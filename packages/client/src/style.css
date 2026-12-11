@@ -842,7 +842,7 @@ body {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  max-width: min(370px, calc(50vw - 185px));
+  max-width: min(340px, calc(50vw - 240px));
   pointer-events: none;
 }
 
@@ -2353,5 +2353,403 @@ body {
 
   .leaderboard-tabs {
     flex: 1 1 100%;
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Tactical Settings / Audio Overlay (Non-Pausing Esc Menu)                  */
+/* ------------------------------------------------------------------------- */
+
+.settings-overlay {
+  z-index: 42;
+  background:
+    radial-gradient(circle at 18% 20%, rgba(56, 189, 248, 0.12), transparent 44%),
+    radial-gradient(circle at 82% 80%, rgba(74, 222, 128, 0.08), transparent 44%),
+    rgba(9, 13, 19, 0.84);
+}
+
+.settings-card {
+  width: min(640px, 100%);
+  gap: 14px;
+}
+
+.settings-header {
+  align-items: center;
+}
+
+.settings-eyebrow-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-live-badge {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--accent-toxic);
+  border: 1px solid rgba(74, 222, 128, 0.55);
+  background: rgba(74, 222, 128, 0.12);
+}
+
+.settings-title {
+  font-size: clamp(20px, 3vw, 26px);
+}
+
+.settings-close-btn {
+  min-width: 32px;
+  padding: 0 9px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
+
+.settings-section {
+  gap: 10px;
+}
+
+.settings-audio-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.settings-slider-wrap {
+  flex: 1 1 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-slider {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent-cyan);
+  cursor: pointer;
+}
+
+.settings-audio-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-mute-btn {
+  min-width: 112px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  border-color: rgba(74, 222, 128, 0.55);
+  background: rgba(74, 222, 128, 0.14);
+  color: #bbf7d0;
+}
+
+.settings-mute-btn.is-muted {
+  border-color: rgba(255, 42, 109, 0.65);
+  background: rgba(255, 42, 109, 0.16);
+  color: #fecdd3;
+}
+
+.settings-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.settings-control-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.settings-keycap {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--bg-panel-solid);
+  border: 1px solid var(--border-strong);
+  color: var(--accent-cyan);
+  white-space: nowrap;
+}
+
+.settings-control-action {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+  text-align: right;
+}
+
+.settings-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Live Tab Scoreboard Overlay (Non-Blocking)                                */
+/* ------------------------------------------------------------------------- */
+
+.scoreboard-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 28;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.scoreboard-panel {
+  width: min(760px, 100%);
+  max-height: min(78vh, 620px);
+  padding: 16px 18px;
+  border-radius: 12px;
+  background: rgba(13, 17, 23, 0.88);
+  border: 1px solid var(--border-strong);
+  box-shadow:
+    0 20px 54px rgba(0, 0, 0, 0.72),
+    0 0 28px rgba(56, 189, 248, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.scoreboard-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.scoreboard-header-left,
+.scoreboard-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scoreboard-mode-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  padding: 3px 9px;
+  border-radius: 6px;
+  color: var(--accent-cyan);
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+}
+
+.scoreboard-mode-badge.is-br {
+  color: var(--accent-amber);
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.6);
+}
+
+.scoreboard-room-badge,
+.scoreboard-alive-badge,
+.scoreboard-hint {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.scoreboard-alive-badge {
+  color: var(--accent-toxic);
+}
+
+.scoreboard-hint {
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+}
+
+.scoreboard-table-wrap {
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(19, 25, 34, 0.72);
+}
+
+.scoreboard-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.scoreboard-table th {
+  text-align: left;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  color: var(--text-muted);
+  background: rgba(24, 32, 44, 0.9);
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.scoreboard-table th.is-num {
+  text-align: right;
+}
+
+.scoreboard-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-main);
+}
+
+.scoreboard-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.scoreboard-table tbody tr.scoreboard-you-row td {
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.scoreboard-table tbody tr.is-eliminated td {
+  opacity: 0.65;
+}
+
+.scoreboard-callsign-wrap,
+.scoreboard-weapon-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.scoreboard-player-name {
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 170px;
+}
+
+.scoreboard-weapon-name {
+  font-weight: 600;
+  color: var(--text-main);
+  white-space: nowrap;
+}
+
+.scoreboard-evo-pill {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: #fef08a;
+  background: rgba(251, 191, 36, 0.2);
+  border: 1px solid rgba(251, 191, 36, 0.85);
+  box-shadow: 0 0 10px rgba(251, 191, 36, 0.25);
+}
+
+.scoreboard-cell-num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.scoreboard-cell-pvp {
+  color: var(--accent-crimson);
+}
+
+.scoreboard-status {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+}
+
+.scoreboard-status.is-alive {
+  color: var(--accent-toxic);
+  border-color: rgba(74, 222, 128, 0.55);
+  background: rgba(74, 222, 128, 0.14);
+}
+
+.scoreboard-status.is-downed {
+  color: var(--accent-amber);
+  border-color: rgba(251, 191, 36, 0.65);
+  background: rgba(251, 191, 36, 0.16);
+}
+
+.scoreboard-status.is-out {
+  color: #fda4af;
+  border-color: rgba(255, 42, 109, 0.55);
+  background: rgba(255, 42, 109, 0.14);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Top-Left HUD Audio Button                                                 */
+/* ------------------------------------------------------------------------- */
+
+.hud-audio-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: rgba(19, 25, 34, 0.88);
+  color: var(--accent-cyan);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.hud-audio-btn:hover {
+  border-color: var(--accent-cyan);
+  background: rgba(24, 32, 44, 0.94);
+}
+
+.hud-audio-btn.is-muted {
+  border-color: rgba(255, 42, 109, 0.65);
+  color: #fda4af;
+}
+
+@media (max-width: 640px) {
+  .settings-controls-grid {
+    grid-template-columns: 1fr;
   }
 }

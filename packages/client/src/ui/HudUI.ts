@@ -30,6 +30,8 @@ export interface HudCallbacks {
   onLeaveMatch?: () => void;
   onPickUpgrade?: (optionIndex: 0 | 1 | 2) => void;
   onOpenLeaderboards?: (tab: 'coop' | 'br') => void;
+  onToggleMute?: () => void;
+  onOpenSettings?: () => void;
 }
 
 export interface HudUpdateMeta {
@@ -88,6 +90,8 @@ export class HudUI {
   private modePill!: HTMLElement;
   private pingValEl!: HTMLElement;
   private playersValEl!: HTMLElement;
+  private muteBtn!: HTMLButtonElement;
+  private settingsBtn!: HTMLButtonElement;
   private rematchBtn!: HTMLButtonElement;
 
   // Top-center refs
@@ -175,6 +179,12 @@ export class HudUI {
     this.hideUpgradeOffer();
     this.hideMatchOver();
     this.hudEl.classList.remove('is-hidden');
+  }
+
+  setAudioState(muted: boolean, volume: number): void {
+    const isSilent = muted || volume <= 0.001;
+    this.muteBtn.textContent = isSilent ? 'SFX MUTED' : `SFX ${Math.round(volume * 100)}%`;
+    this.muteBtn.classList.toggle('is-muted', isSilent);
   }
 
   hide(): void {
@@ -821,6 +831,20 @@ export class HudUI {
     netPill.appendChild(divider);
     netPill.appendChild(this.playersValEl);
 
+    this.muteBtn = el('button', 'hud-audio-btn', 'SFX ON');
+    this.muteBtn.type = 'button';
+    this.muteBtn.title = 'Toggle audio mute';
+    this.muteBtn.addEventListener('click', () => {
+      this.callbacks.onToggleMute?.();
+    });
+
+    this.settingsBtn = el('button', 'hud-audio-btn', 'ESC · AUDIO');
+    this.settingsBtn.type = 'button';
+    this.settingsBtn.title = 'Open tactical settings (Esc)';
+    this.settingsBtn.addEventListener('click', () => {
+      this.callbacks.onOpenSettings?.();
+    });
+
     this.rematchBtn = el('button', 'hud-btn hud-btn-rematch is-hidden', 'Lobby / Rematch');
     this.rematchBtn.type = 'button';
     this.rematchBtn.addEventListener('click', () => {
@@ -836,6 +860,8 @@ export class HudUI {
     topLeft.appendChild(this.roomBtn);
     topLeft.appendChild(this.modePill);
     topLeft.appendChild(netPill);
+    topLeft.appendChild(this.muteBtn);
+    topLeft.appendChild(this.settingsBtn);
     topLeft.appendChild(this.rematchBtn);
     topLeft.appendChild(leaveBtn);
 
@@ -1010,7 +1036,7 @@ export class HudUI {
       el(
         'div',
         'hud-controls-legend',
-        'WASD Move · Mouse Aim · LMB Fire · Space/Shift Dash',
+        'WASD Move · Mouse Fire · Space Dash · Tab Score · Esc Audio',
       ),
     );
 

@@ -10,6 +10,7 @@ import {
   getWeaponProfile,
   normalize,
   stepPlayerMovement,
+  type BossArchetype,
   type DamageEventStyle,
   type Difficulty,
   type EvolvedWeaponId,
@@ -25,8 +26,11 @@ import {
   type StormState,
   type Vec2,
   type WaveState,
+  type ZombieArchetype,
 } from '@openoutburst/shared';
+import type { AudioEngine } from '../audio/AudioEngine';
 import type { HudUI } from '../ui/HudUI';
+import type { ScoreboardOverlay } from '../ui/ScoreboardOverlay';
 import type { NetworkClient } from '../net/NetworkClient';
 import {
   ArenaRenderer,
@@ -77,6 +81,8 @@ function getHitSparkColor(style: DamageEventStyle): number {
 
 export interface GameClientCallbacks {
   onPickUpgrade?: (optionIndex: 0 | 1 | 2) => void;
+  audio?: AudioEngine;
+  scoreboard?: ScoreboardOverlay;
 }
 
 export class GameClient {
@@ -84,10 +90,13 @@ export class GameClient {
   private readonly network: NetworkClient;
   private readonly hud: HudUI;
   private readonly callbacks: GameClientCallbacks;
+  private readonly audio?: AudioEngine;
+  private readonly scoreboard?: ScoreboardOverlay;
 
   private activeMatch = false;
   private matchEnded = false;
   private hasPendingUpgradeOffer = false;
+  private roomCode = '';
   private localPlayerId = '';
   private mode: GameMode = 'coop';
   private difficulty: Difficulty = 'normal';
@@ -101,6 +110,11 @@ export class GameClient {
   private lastLocalEvolvedWeaponId: EvolvedWeaponId | null = null;
   private latestWave: WaveState | null = null;
   private latestStorm: StormState | undefined = undefined;
+  private lastBossName: string | undefined = undefined;
+  private prevGraceRemainingSec = 0;
+  private downedHeartbeatTimerSec = 0;
+  private lastSnapshotPlayers: readonly SnapshotPlayer[] = [];
+  private lastZombieArchetypes = new Map<number, ZombieArchetype | BossArchetype>();
   private minimapTimerSec = 0;
 
   private predictedState: PlayerMoveState = this.createEmptyMoveState();
@@ -132,13 +146,20 @@ export class GameClient {
     this.network = network;
     this.hud = hud;
     this.callbacks = callbacks ?? {};
+    this.audio = callbacks?.audio;
+    this.scoreboard = callbacks?.scoreboard;
     this.renderer.setTickCallback((dt) => this.onFrame(dt));
+  }
+
+  public isInMatch(): boolean {
+    return this.activeMatch;
   }
 
   public startMatch(
     msg: MatchStartMessage,
     meta: { roomCode: string; isHost: boolean },
   ): void {
+    this.roomCode = meta.roomCode;
     this.localPlayerId = msg.localPlayerId;
     this.mode = msg.mode;
     this.difficulty = msg.difficulty;
@@ -151,6 +172,12 @@ export class GameClient {
     this.lastLocalEvolvedWeaponId = null;
     this.latestWave = null;
     this.latestStorm = undefined;
+    this.lastBossName = undefined;
+    this.prevGraceRemainingSec = 0;
+    this.downedHeartbeatTimerSec = 0;
+    this.lastSnapshotPlayers = [];
+    this.lastZombieArchetypes.clear();
+    this.scoreboard?.hide();
     this.minimapTimerSec = 0.05;
     this.predictedState = this.createEmptyMoveState();
     this.prevPredictedPos = { x: msg.worldSize * 0.5, y: msg.worldSize * 0.5 };
@@ -198,6 +225,7 @@ export class GameClient {
     this.firing = false;
     this.dashLatched = false;
     this.pendingInputs = [];
+    this.scoreboard?.hide();
   }
 
   public stopMatch(): void {
@@ -209,12 +237,18 @@ export class GameClient {
     this.lastLocalEvolvedWeaponId = null;
     this.latestWave = null;
     this.latestStorm = undefined;
+    this.lastBossName = undefined;
+    this.prevGraceRemainingSec = 0;
+    this.downedHeartbeatTimerSec = 0;
+    this.lastSnapshotPlayers = [];
+    this.lastZombieArchetypes.clear();
     this.minimapTimerSec = 0;
     this.pendingInputs = [];
     this.snapshotBuffer = [];
     this.pressedKeys.clear();
     this.firing = false;
     this.dashLatched = false;
+    this.scoreboard?.hide();
     this.renderer.clearDynamicEntities();
     this.hud.hide();
   }
@@ -244,6 +278,23 @@ export class GameClient {
 
     this.latestWave = snapshot.wave ?? null;
     this.latestStorm = snapshot.storm;
+    this.lastSnapshotPlayers = snapshot.players;
+
+    // Detect Boss spawn for siren + camera shake
+    const currentBossName = snapshot.wave?.bossName;
+    if (currentBossName && currentBossName !== this.lastBossName) {
+      this.audio?.playBossSiren();
+      this.renderer.addScreenShake(5.5);
+    }
+    this.lastBossName = currentBossName;
+
+    // Detect PvP Grace Period expiration
+    const currentGrace = snapshot.graceRemainingSec ?? 0;
+    if (this.prevGraceRemainingSec > 0 && currentGrace <= 0) {
+      this.audio?.playGraceEnd();
+      this.renderer.addScreenShake(4.0);
+    }
+    this.prevGraceRemainingSec = currentGrace;
 
     let authPlayer: SnapshotPlayer | null = null;
     let aliveCount = 0;
@@ -261,6 +312,8 @@ export class GameClient {
       if (nextEvolved !== null && nextEvolved !== this.lastLocalEvolvedWeaponId) {
         const evoName = STARTER_WEAPONS[authPlayer.weaponId].evolution.name;
         this.hud.showEventBanner(`WEAPON EVOLVED // ${evoName.toUpperCase()}`, 'gold');
+        this.audio?.playEvolution();
+        this.renderer.addScreenShake(4.5);
       }
       this.lastLocalEvolvedWeaponId = nextEvolved;
 
@@ -288,30 +341,88 @@ export class GameClient {
       this.reconcileLocalPlayer(authPlayer, snapshot.lastSeq);
     }
 
+    if (this.scoreboard?.isVisible()) {
+      this.scoreboard.update(snapshot.players, this.localPlayerId, this.mode, this.roomCode);
+    }
+
+    const localPos = this.getLocalRenderPosition();
+    const shakeAttenuation = (x: number, y: number, maxRange = 900): number => {
+      const dist = Math.hypot(x - localPos.x, y - localPos.y);
+      return clamp(1 - dist / maxRange, 0, 1);
+    };
+
     for (const ev of snapshot.events) {
       if (ev.kind === 'hit') {
         this.renderer.spawnHitSpark(ev.x, ev.y, getHitSparkColor(ev.style));
-      } else if (ev.kind === 'kill' && ev.isPlayerKill) {
-        const killerName =
-          ev.killerName ??
-          snapshot.players.find((p) => p.id === ev.killerId)?.nickname ??
-          (ev.killerId.toLowerCase().includes('storm') ? 'TOXIC STORM' : 'RIVAL');
-        const victimName =
-          ev.victimName ??
-          snapshot.players.find((p) => p.id === String(ev.victimId))?.nickname ??
-          'SURVIVOR';
-        const isLocalInvolved =
-          ev.killerId === this.localPlayerId || String(ev.victimId) === this.localPlayerId;
-        this.hud.pushKillfeed(killerName, victimName, isLocalInvolved);
+        this.renderer.spawnDamageNumber(ev.x, ev.y, ev.amount, ev.style);
+        this.renderer.triggerHitFlash(ev.targetId);
+        const isLocalTarget = String(ev.targetId) === this.localPlayerId;
+        if (isLocalTarget && ev.style !== 'heal') {
+          this.renderer.addScreenShake(clamp(ev.amount * 0.22, 2.5, 6.5));
+          this.audio?.playPlayerHurt();
+        } else if (shakeAttenuation(ev.x, ev.y, 1100) > 0.05) {
+          this.audio?.playHit(ev.style);
+        }
+      } else if (ev.kind === 'kill') {
+        if (ev.isPlayerKill) {
+          this.renderer.spawnDecal('blood', ev.x, ev.y, 1.2);
+          if (shakeAttenuation(ev.x, ev.y, 1200) > 0.05) {
+            this.audio?.playZombieKill(false);
+          }
+          const killerName =
+            ev.killerName ??
+            snapshot.players.find((p) => p.id === ev.killerId)?.nickname ??
+            (ev.killerId.toLowerCase().includes('storm') ? 'TOXIC STORM' : 'RIVAL');
+          const victimName =
+            ev.victimName ??
+            snapshot.players.find((p) => p.id === String(ev.victimId))?.nickname ??
+            'SURVIVOR';
+          const isLocalInvolved =
+            ev.killerId === this.localPlayerId || String(ev.victimId) === this.localPlayerId;
+          this.hud.pushKillfeed(killerName, victimName, isLocalInvolved);
+        } else {
+          const prevArchetype = this.lastZombieArchetypes.get(Number(ev.victimId));
+          const isBloater = prevArchetype === 'bloater';
+          const isBossKill =
+            prevArchetype === 'broodmother' ||
+            prevArchetype === 'siege_behemoth' ||
+            prevArchetype === 'plague_archon';
+          this.renderer.spawnDecal(
+            'ichor',
+            ev.x,
+            ev.y,
+            isBossKill ? 1.85 : isBloater ? 1.35 : 0.92,
+          );
+          if (isBossKill) {
+            this.renderer.addScreenShake(10);
+          }
+          if (shakeAttenuation(ev.x, ev.y, 1100) > 0.05) {
+            this.audio?.playZombieKill(isBloater);
+          }
+        }
       } else if (ev.kind === 'explosion') {
         this.renderer.spawnExplosion(ev.x, ev.y, ev.radius, ev.color);
+        this.renderer.spawnDecal('scorch', ev.x, ev.y, clamp(ev.radius / 82, 0.72, 1.85));
+        const atten = shakeAttenuation(ev.x, ev.y, 1050);
+        if (atten > 0.05) {
+          this.renderer.addScreenShake(clamp((ev.radius / 18) * atten, 1.5, 9.5));
+          this.audio?.playExplosion(ev.radius);
+        }
       } else if (ev.kind === 'bossTelegraph') {
         this.renderer.addTelegraph(ev);
       } else if (ev.kind === 'pulseNova') {
         this.renderer.spawnPulseNova(ev.x, ev.y, ev.radius, ev.color);
+        const atten = shakeAttenuation(ev.x, ev.y, 900);
+        if (atten > 0.1) {
+          this.renderer.addScreenShake(2.8 * atten);
+          this.audio?.playPulseNova();
+        }
       } else if (ev.kind === 'chainLightning') {
         this.renderer.spawnChainLightning(ev.points);
+      } else if (ev.kind === 'revive') {
+        this.audio?.playRevive();
       } else if (ev.kind === 'supplyDrop') {
+        this.audio?.playSupplyDrop(ev.phase);
         if (ev.phase === 'announced') {
           const incomingDrop = snapshot.supplyDrops.find((d) => d.state === 'incoming');
           const sec = incomingDrop
@@ -320,6 +431,11 @@ export class GameClient {
           this.hud.showEventBanner(`SUPPLY DROP INCOMING (${sec}s)`, 'amber');
         } else if (ev.phase === 'landed') {
           this.hud.showEventBanner('SUPPLY DROP LANDED — CAPTURE ZONE ACTIVE', 'cyan');
+          this.renderer.spawnDecal('scorch', ev.x, ev.y, 1.35);
+          const atten = shakeAttenuation(ev.x, ev.y, 1400);
+          if (atten > 0.05) {
+            this.renderer.addScreenShake(7.5 * atten);
+          }
         } else if (ev.phase === 'claimed') {
           const claimer = ev.claimedBy
             ? snapshot.players.find((p) => p.id === ev.claimedBy)
@@ -338,7 +454,16 @@ export class GameClient {
         if (target) {
           this.renderer.spawnLevelUpBurst(target.x, target.y);
         }
+        if (ev.playerId === this.localPlayerId) {
+          this.audio?.playLevelUp();
+        }
       }
+    }
+
+    // Track current zombie archetypes for death splat sizing on the next tick
+    this.lastZombieArchetypes.clear();
+    for (const z of snapshot.zombies) {
+      this.lastZombieArchetypes.set(z.id, z.archetype);
     }
   }
 
@@ -486,7 +611,7 @@ export class GameClient {
     if (!this.matchEnded) {
       this.updateAimFromMouse(localRenderPos);
 
-      // Client-side immediate muzzle flash feedback synced to weapon fireRate
+      // Client-side immediate muzzle flash, recoil, shell casing & gunshot SFX synced to weapon fireRate
       this.muzzleFlashCooldownSec = Math.max(0, this.muzzleFlashCooldownSec - safeDt);
       if (
         this.firing &&
@@ -494,15 +619,50 @@ export class GameClient {
         this.latestLocalSnapshot.lifeState === 'alive' &&
         this.muzzleFlashCooldownSec <= 0
       ) {
+        const isEvolved = Boolean(this.latestLocalSnapshot.evolvedWeaponId);
         const profile = getWeaponProfile(
           this.latestLocalSnapshot.weaponId,
           this.latestLocalSnapshot.weaponLevel,
-          Boolean(this.latestLocalSnapshot.evolvedWeaponId),
+          isEvolved,
         );
         const muzzleX = localRenderPos.x + Math.cos(this.aimAngle) * 26;
         const muzzleY = localRenderPos.y + Math.sin(this.aimAngle) * 26;
         this.renderer.spawnMuzzleFlash(muzzleX, muzzleY, this.aimAngle, profile.color);
+
+        const kickPx =
+          this.latestLocalSnapshot.weaponId === 'breacher_shotgun'
+            ? 8
+            : this.latestLocalSnapshot.weaponId === 'rail_lance'
+              ? 7
+              : this.latestLocalSnapshot.weaponId === 'cryo_plasma'
+                ? 3.5
+                : 5;
+        this.renderer.triggerWeaponRecoil(this.localPlayerId, kickPx);
+
+        if (this.latestLocalSnapshot.weaponId !== 'cryo_plasma') {
+          const breechX = localRenderPos.x + Math.cos(this.aimAngle) * 12;
+          const breechY = localRenderPos.y + Math.sin(this.aimAngle) * 12;
+          this.renderer.spawnShellCasing(
+            breechX,
+            breechY,
+            this.aimAngle,
+            isEvolved ? profile.color : COLORS.playerAmber,
+          );
+        }
+
+        this.audio?.playShot(this.latestLocalSnapshot.weaponId, isEvolved);
         this.muzzleFlashCooldownSec = 1 / Math.max(0.1, profile.fireRate);
+      }
+
+      // Downed heartbeat audio cue in Co-op
+      if (this.latestLocalSnapshot?.lifeState === 'downed') {
+        this.downedHeartbeatTimerSec -= safeDt;
+        if (this.downedHeartbeatTimerSec <= 0) {
+          this.audio?.playDownedHeartbeat();
+          this.downedHeartbeatTimerSec = 1.05;
+        }
+      } else {
+        this.downedHeartbeatTimerSec = 0;
       }
     }
 
@@ -594,6 +754,7 @@ export class GameClient {
       if (!isAlive) {
         this.predictedState.dashTimeRemainingSec = 0;
       }
+      const prevDashTime = this.predictedState.dashTimeRemainingSec;
       stepPlayerMovement(
         this.predictedState,
         {
@@ -607,6 +768,9 @@ export class GameClient {
         this.hazards,
         this.worldSize,
       );
+      if (prevDashTime <= 0 && this.predictedState.dashTimeRemainingSec > 0) {
+        this.audio?.playDash();
+      }
       this.pendingInputs.push({ seq, input: inputMsg });
       if (this.pendingInputs.length > 90) {
         this.pendingInputs.shift();
@@ -927,6 +1091,20 @@ export class GameClient {
       return;
     }
 
+    if (event.code === 'Tab') {
+      event.preventDefault();
+      if (this.scoreboard && !this.scoreboard.isVisible()) {
+        this.scoreboard.update(
+          this.lastSnapshotPlayers,
+          this.localPlayerId,
+          this.mode,
+          this.roomCode,
+        );
+        this.scoreboard.show();
+      }
+      return;
+    }
+
     if (!event.repeat && this.hasPendingUpgradeOffer) {
       if (event.code === 'Digit1') {
         this.callbacks.onPickUpgrade?.(0);
@@ -961,6 +1139,9 @@ export class GameClient {
 
   private readonly handleKeyUp = (event: KeyboardEvent): void => {
     this.pressedKeys.delete(event.code);
+    if (event.code === 'Tab') {
+      this.scoreboard?.hide();
+    }
   };
 
   private readonly handleMouseMove = (event: MouseEvent): void => {
@@ -991,5 +1172,6 @@ export class GameClient {
     this.pressedKeys.clear();
     this.firing = false;
     this.dashLatched = false;
+    this.scoreboard?.hide();
   };
 }

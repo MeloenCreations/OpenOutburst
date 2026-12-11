@@ -1,4 +1,4 @@
-import { Application, Container, Graphics, Text, TextStyle } from 'pixi.js';
+import { Application, Container, Graphics, Sprite, Text, TextStyle, Texture } from 'pixi.js';
 import {
   BOSS_DEFS,
   COLORS,
@@ -17,6 +17,7 @@ import {
   isBossArchetype,
   isZombieArchetype,
   type BossArchetype,
+  type DamageEventStyle,
   type EvolvedWeaponId,
   type HazardKind,
   type MapHazard,
@@ -34,6 +35,13 @@ import {
   type WeaponId,
   type ZombieArchetype,
 } from '@openoutburst/shared';
+import {
+  BOSS_ATLAS_BASE_RADIUS,
+  ZOMBIE_ATLAS_BASE_RADIUS,
+  createSpriteAtlas,
+  type SpriteAtlas,
+  type SurvivorTextureKey,
+} from './SpriteAtlas';
 
 export interface RenderPlayerState {
   id: string;
@@ -103,6 +111,7 @@ export interface RenderFrameState {
 
 interface PooledPlayerRig {
   container: Container;
+  shadowGraphic: Graphics;
   reviveZoneRing: Graphics;
   reviveProgressArc: Graphics;
   shieldHalo: Graphics;
@@ -111,8 +120,10 @@ interface PooledPlayerRig {
   droneGraphic: Graphics;
   hullGroup: Container;
   dashAura: Graphics;
-  bodyGraphic: Graphics;
-  weaponGraphic: Graphics;
+  evolvedCrestGraphic: Graphics;
+  bodySprite: Sprite;
+  bodyFlashSprite: Sprite;
+  weaponSprite: Sprite;
   hitboxDot: Graphics;
   hudGroup: Container;
   nameText: Text;
@@ -122,8 +133,7 @@ interface PooledPlayerRig {
   lastWeaponId: WeaponId | null;
   lastEvolvedWeaponId: EvolvedWeaponId | null;
   lastBodyColor: number;
-  lastIsLocal: boolean;
-  lastIsEnemy: boolean;
+  lastRigVariant: SurvivorTextureKey | null;
   lastNickname: string;
   lastReviveProgress: number;
 }
@@ -149,7 +159,8 @@ interface PooledZombieRig {
   secondaryAuraGraphic: Graphics;
   chillRing: Graphics;
   hullGroup: Container;
-  bodyGraphic: Graphics;
+  bodySprite: Sprite;
+  bodyFlashSprite: Sprite;
   hpGroup: Container;
   hpBarBg: Graphics;
   hpBarFill: Graphics;
@@ -162,11 +173,11 @@ interface PooledZombieRig {
 
 interface PooledBullet {
   container: Container;
-  roundHalo: Graphics;
+  roundHalo: Sprite;
   roundRim: Graphics;
   roundBody: Graphics;
   roundCore: Graphics;
-  railHalo: Graphics;
+  railHalo: Sprite;
   railBody: Graphics;
   railCore: Graphics;
   inUse: boolean;
@@ -224,10 +235,21 @@ interface PooledAfterimage {
 }
 
 interface PooledMuzzleFlash {
+  container: Container;
+  halo: Sprite;
   graphic: Graphics;
   active: boolean;
   ageSec: number;
   lifetimeSec: number;
+}
+
+interface PooledExplosionFlash {
+  sprite: Sprite;
+  active: boolean;
+  ageSec: number;
+  lifetimeSec: number;
+  startScale: number;
+  endScale: number;
 }
 
 interface PooledSpark {
@@ -239,6 +261,46 @@ interface PooledSpark {
   vy: number;
   ageSec: number;
   lifetimeSec: number;
+}
+
+interface PooledShellCasing {
+  graphic: Graphics;
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  vr: number;
+  ageSec: number;
+  lifetimeSec: number;
+}
+
+interface PooledDecal {
+  sprite: Sprite;
+  active: boolean;
+  ageSec: number;
+  baseAlpha: number;
+}
+
+interface PooledFloatingText {
+  text: Text;
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  ageSec: number;
+  lifetimeSec: number;
+  baseScale: number;
+  peakScale: number;
+}
+
+interface PooledEdgeIndicator {
+  container: Container;
+  chevron: Graphics;
+  label: Text;
+  lastColor: number;
+  lastLabel: string;
 }
 
 interface PooledShockwave {
@@ -262,6 +324,21 @@ const DRONE_ORBIT_RADIUS = 46;
 const MAX_POOLED_SAWBLADES = Math.max(8, 2 + MAX_SUB_WEAPON_LEVEL);
 const XP_ORB_HIGH_VALUE_THRESHOLD = 30;
 
+const MAX_DECALS = 250;
+const DECAL_HOLD_SEC = 14;
+const DECAL_FADE_SEC = 6;
+const MAX_SHELL_CASINGS = 80;
+const MAX_FLOATING_TEXTS = 90;
+const MAX_EDGE_INDICATORS = 12;
+const MAX_EXPLOSION_FLASHES = 24;
+const MAX_SCREEN_SHAKE_PX = 14;
+const WEAPON_MOUNT_X = 4;
+const WEAPON_MOUNT_Y = 5;
+const EDGE_VIEW_MARGIN_PX = 28;
+const EDGE_INSET_PX = 46;
+const MINIMAP_EXCLUSION_W = 210;
+const MINIMAP_EXCLUSION_H = 215;
+
 const NAMEPLATE_STYLE = new TextStyle({
   fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
   fontSize: 12,
@@ -275,15 +352,56 @@ const NAMEPLATE_STYLE = new TextStyle({
   },
 });
 
+const EDGE_INDICATOR_STYLE = new TextStyle({
+  fontFamily: 'JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace',
+  fontSize: 10,
+  fontWeight: '700',
+  fill: 0xf8fafc,
+  stroke: {
+    color: 0x05080f,
+    width: 2.5,
+    join: 'round',
+  },
+});
+
+function createDamageStyle(fill: number, fontSize: number): TextStyle {
+  return new TextStyle({
+    fontFamily: 'JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace',
+    fontSize,
+    fontWeight: '700',
+    fill,
+    stroke: {
+      color: 0x05080f,
+      width: 3,
+      join: 'round',
+    },
+    dropShadow: {
+      color: 0x020408,
+      alpha: 0.9,
+      blur: 2,
+      distance: 1,
+    },
+  });
+}
+
+const DAMAGE_NUMBER_STYLES: Record<DamageEventStyle, TextStyle> = {
+  normal: createDamageStyle(0xe2f4ff, 13),
+  crit: createDamageStyle(0xfbbf24, 17),
+  burn: createDamageStyle(0xfb923c, 13),
+  pvp: createDamageStyle(0xff2a6d, 15),
+  heal: createDamageStyle(0x34d399, 14),
+};
+
 export class ArenaRenderer {
   private app: Application | null = null;
   private host: HTMLElement | null = null;
+  private atlas: SpriteAtlas | null = null;
 
   private readonly worldContainer = new Container();
   private readonly floorLayer = new Container();
   private readonly hazardLayer = new Container();
-  private readonly tempHazardLayer = new Container();
   private readonly decalLayer = new Container();
+  private readonly tempHazardLayer = new Container();
   private readonly obstacleLayer = new Container();
   private readonly telegraphLayer = new Container();
   private readonly supplyDropLayer = new Container();
@@ -294,7 +412,9 @@ export class ArenaRenderer {
   private readonly bulletLayer = new Container();
   private readonly fxLayer = new Container();
   private readonly stormLayer = new Container();
+  private readonly floatingTextLayer = new Container();
   private readonly uiWorldLayer = new Container();
+  private readonly edgeIndicatorLayer = new Container();
 
   private worldSize = WORLD_SIZE;
   private zoom = 1;
@@ -303,10 +423,15 @@ export class ArenaRenderer {
   private cameraSnapped = false;
   private previewTimeSec = 0;
   private animTimeSec = 0;
+  private shakeIntensity = 0;
+  private shakeOffsetX = 0;
+  private shakeOffsetY = 0;
 
   private readonly activePlayerRigs = new Map<string, PooledPlayerRig>();
   private readonly freePlayerRigs: PooledPlayerRig[] = [];
   private readonly dashTrailCooldowns = new Map<string, number>();
+  private readonly weaponRecoilOffsets = new Map<string, number>();
+  private readonly hitFlashTimers = new Map<string | number, number>();
 
   private readonly activeZombieRigs = new Map<number, PooledZombieRig>();
   private readonly freeZombieRigs: PooledZombieRig[] = [];
@@ -321,9 +446,15 @@ export class ArenaRenderer {
 
   private readonly afterimagePool: PooledAfterimage[] = [];
   private readonly muzzleFlashPool: PooledMuzzleFlash[] = [];
+  private readonly explosionFlashPool: PooledExplosionFlash[] = [];
   private readonly sparkPool: PooledSpark[] = [];
+  private readonly shellCasingPool: PooledShellCasing[] = [];
   private readonly shockwavePool: PooledShockwave[] = [];
   private readonly chainLightningPool: PooledChainLightning[] = [];
+  private readonly decalPool: PooledDecal[] = [];
+  private decalHead = 0;
+  private readonly floatingTextPool: PooledFloatingText[] = [];
+  private readonly edgeIndicatorPool: PooledEdgeIndicator[] = [];
 
   private readonly stormFogGraphic = new Graphics();
   private readonly stormRingGraphic = new Graphics();
@@ -351,6 +482,7 @@ export class ArenaRenderer {
 
     this.app = app;
     host.replaceChildren(app.canvas);
+    this.atlas = createSpriteAtlas();
 
     this.stormLayer.addChild(
       this.stormFogGraphic,
@@ -362,8 +494,8 @@ export class ArenaRenderer {
     this.worldContainer.addChild(
       this.floorLayer,
       this.hazardLayer,
-      this.tempHazardLayer,
       this.decalLayer,
+      this.tempHazardLayer,
       this.obstacleLayer,
       this.telegraphLayer,
       this.supplyDropLayer,
@@ -374,9 +506,10 @@ export class ArenaRenderer {
       this.bulletLayer,
       this.fxLayer,
       this.stormLayer,
+      this.floatingTextLayer,
       this.uiWorldLayer,
     );
-    app.stage.addChild(this.worldContainer);
+    app.stage.addChild(this.worldContainer, this.edgeIndicatorLayer);
 
     this.prewarmPools();
     this.buildReticle();
@@ -406,7 +539,7 @@ export class ArenaRenderer {
 
     this.clearLayerChildren(this.floorLayer);
     this.clearLayerChildren(this.hazardLayer);
-    this.clearLayerChildren(this.decalLayer);
+    this.resetDecals();
     this.clearLayerChildren(this.obstacleLayer);
 
     this.drawArenaFloor(this.floorLayer, map.worldSize);
@@ -425,6 +558,11 @@ export class ArenaRenderer {
       this.activePlayerRigs.delete(id);
     }
     this.dashTrailCooldowns.clear();
+    this.weaponRecoilOffsets.clear();
+    this.hitFlashTimers.clear();
+    this.shakeIntensity = 0;
+    this.shakeOffsetX = 0;
+    this.shakeOffsetY = 0;
 
     for (const [id, rig] of this.activeZombieRigs) {
       rig.container.visible = false;
@@ -472,12 +610,22 @@ export class ArenaRenderer {
 
     for (const flash of this.muzzleFlashPool) {
       flash.active = false;
-      flash.graphic.visible = false;
+      flash.container.visible = false;
+    }
+
+    for (const flash of this.explosionFlashPool) {
+      flash.active = false;
+      flash.sprite.visible = false;
     }
 
     for (const spark of this.sparkPool) {
       spark.active = false;
       spark.graphic.visible = false;
+    }
+
+    for (const shell of this.shellCasingPool) {
+      shell.active = false;
+      shell.graphic.visible = false;
     }
 
     for (const wave of this.shockwavePool) {
@@ -488,6 +636,17 @@ export class ArenaRenderer {
     for (const bolt of this.chainLightningPool) {
       bolt.active = false;
       bolt.graphic.visible = false;
+    }
+
+    this.resetDecals();
+
+    for (const ft of this.floatingTextPool) {
+      ft.active = false;
+      ft.text.visible = false;
+    }
+
+    for (const ind of this.edgeIndicatorPool) {
+      ind.container.visible = false;
     }
 
     this.reticle.visible = false;
@@ -520,11 +679,25 @@ export class ArenaRenderer {
     this.animTimeSec += safeDt;
 
     if (!state.activeMatch) {
+      this.shakeIntensity = 0;
+      this.shakeOffsetX = 0;
+      this.shakeOffsetY = 0;
       this.stormLayer.visible = false;
       this.updatePreviewCamera(safeDt);
       this.reticle.visible = false;
+      this.hideEdgeIndicators();
       this.stepFx(safeDt);
       return;
+    }
+
+    if (this.shakeIntensity > 0.05) {
+      const ang = Math.random() * Math.PI * 2;
+      const mag = (0.45 + Math.random() * 0.55) * this.shakeIntensity;
+      this.shakeOffsetX = Math.cos(ang) * mag;
+      this.shakeOffsetY = Math.sin(ang) * mag;
+    } else {
+      this.shakeOffsetX = 0;
+      this.shakeOffsetY = 0;
     }
 
     let localPlayer: RenderPlayerState | null = null;
@@ -558,6 +731,7 @@ export class ArenaRenderer {
     this.syncBullets(state.bullets);
     this.stepFx(safeDt);
     this.syncStorm(state.storm);
+    this.syncEdgeIndicators(state);
 
     if (state.showReticle && state.mouseWorld) {
       this.reticle.visible = true;
@@ -565,6 +739,132 @@ export class ArenaRenderer {
     } else {
       this.reticle.visible = false;
     }
+  }
+
+  public triggerWeaponRecoil(playerId: string, kickPx = 6): void {
+    const current = this.weaponRecoilOffsets.get(playerId) ?? 0;
+    this.weaponRecoilOffsets.set(playerId, clamp(current + Math.max(0, kickPx), 0, 12));
+  }
+
+  public triggerHitFlash(targetId: string | number, durationSec = 0.08): void {
+    const existing = this.hitFlashTimers.get(targetId) ?? 0;
+    this.hitFlashTimers.set(targetId, Math.max(existing, Math.max(0.01, durationSec)));
+  }
+
+  public addScreenShake(intensity: number): void {
+    if (intensity <= 0) {
+      return;
+    }
+    this.shakeIntensity = clamp(this.shakeIntensity + intensity, 0, MAX_SCREEN_SHAKE_PX);
+  }
+
+  public spawnShellCasing(
+    x: number,
+    y: number,
+    aimAngle: number,
+    color: number = COLORS.playerAmber,
+  ): void {
+    const shell = this.acquireShellCasing();
+    if (!shell) {
+      return;
+    }
+    const ejectAngle = aimAngle + Math.PI * 0.5 + (Math.random() - 0.5) * 0.55;
+    const speed = 95 + Math.random() * 85;
+    shell.active = true;
+    shell.x = x;
+    shell.y = y;
+    shell.vx = Math.cos(ejectAngle) * speed;
+    shell.vy = Math.sin(ejectAngle) * speed;
+    shell.vr = (Math.random() > 0.5 ? 1 : -1) * (12 + Math.random() * 14);
+    shell.ageSec = 0;
+    shell.lifetimeSec = 0.52 + Math.random() * 0.08;
+    shell.graphic.visible = true;
+    shell.graphic.position.set(x, y);
+    shell.graphic.rotation = Math.random() * Math.PI * 2;
+    shell.graphic.tint = color;
+    shell.graphic.alpha = 0.92;
+  }
+
+  public spawnDecal(
+    kind: 'ichor' | 'scorch' | 'blood',
+    x: number,
+    y: number,
+    scale = 1,
+    tint?: number,
+  ): void {
+    if (!this.atlas || this.decalPool.length === 0) {
+      return;
+    }
+    const slot = this.decalPool[this.decalHead];
+    if (!slot) {
+      return;
+    }
+    this.decalHead = (this.decalHead + 1) % MAX_DECALS;
+
+    let tex: Texture;
+    if (kind === 'scorch') {
+      tex = this.atlas.decals.scorch;
+    } else if (kind === 'blood') {
+      tex = this.atlas.decals.blood;
+    } else {
+      const variants = this.atlas.decals.ichor;
+      tex = variants[Math.floor(Math.random() * variants.length)] ?? variants[0] ?? Texture.EMPTY;
+    }
+
+    const baseAlpha = kind === 'scorch' ? 0.85 : kind === 'blood' ? 0.72 : 0.78;
+    slot.active = true;
+    slot.ageSec = 0;
+    slot.baseAlpha = baseAlpha;
+    slot.sprite.texture = tex;
+    slot.sprite.visible = true;
+    slot.sprite.position.set(x, y);
+    slot.sprite.rotation = Math.random() * Math.PI * 2;
+    slot.sprite.scale.set(Math.max(0.25, scale));
+    slot.sprite.tint = tint ?? 0xffffff;
+    slot.sprite.alpha = baseAlpha;
+
+    if (this.decalLayer.children.length > 1) {
+      this.decalLayer.setChildIndex(slot.sprite, this.decalLayer.children.length - 1);
+    }
+  }
+
+  public spawnDamageNumber(
+    x: number,
+    y: number,
+    amount: number,
+    style: DamageEventStyle,
+  ): void {
+    const slot = this.acquireFloatingText();
+    if (!slot) {
+      return;
+    }
+    const rounded = Math.max(1, Math.round(amount));
+    const label =
+      style === 'crit'
+        ? `${rounded}!`
+        : style === 'heal'
+          ? `+${rounded}`
+          : `${rounded}`;
+
+    const startScale = style === 'crit' ? 1.38 : 1.2;
+    const baseScale = style === 'crit' ? 1.06 : 1.0;
+
+    slot.active = true;
+    slot.ageSec = 0;
+    slot.lifetimeSec = 0.72;
+    slot.x = x + (Math.random() - 0.5) * 14;
+    slot.y = y - 10 + (Math.random() - 0.5) * 8;
+    slot.vx = (Math.random() - 0.5) * 28;
+    slot.vy = style === 'crit' ? -56 : -44;
+    slot.baseScale = baseScale;
+    slot.peakScale = startScale;
+
+    slot.text.style = DAMAGE_NUMBER_STYLES[style];
+    slot.text.text = label;
+    slot.text.visible = true;
+    slot.text.position.set(slot.x, slot.y);
+    slot.text.scale.set(startScale);
+    slot.text.alpha = 1;
   }
 
   public spawnMuzzleFlash(x: number, y: number, angle: number, color: number): void {
@@ -575,12 +875,13 @@ export class ArenaRenderer {
     flash.active = true;
     flash.ageSec = 0;
     flash.lifetimeSec = 0.065;
-    flash.graphic.visible = true;
-    flash.graphic.position.set(x, y);
-    flash.graphic.rotation = angle;
+    flash.container.visible = true;
+    flash.container.position.set(x, y);
+    flash.container.rotation = angle;
+    flash.container.alpha = 0.96;
+    flash.container.scale.set(1.0);
     flash.graphic.tint = color;
-    flash.graphic.alpha = 0.95;
-    flash.graphic.scale.set(1.0);
+    flash.halo.tint = color;
   }
 
   public spawnHitSpark(x: number, y: number, color: number): void {
@@ -610,6 +911,8 @@ export class ArenaRenderer {
 
   public spawnExplosion(x: number, y: number, radius: number, color: number): void {
     const safeRadius = Math.max(24, radius);
+    this.spawnExplosionFlash(x, y, safeRadius, color);
+
     const wave = this.acquireShockwave();
     if (wave) {
       wave.active = true;
@@ -649,6 +952,8 @@ export class ArenaRenderer {
 
   public spawnPulseNova(x: number, y: number, radius: number, color: number): void {
     const safeRadius = Math.max(40, radius);
+    this.spawnExplosionFlash(x, y, safeRadius * 0.85, color);
+
     const outerWave = this.acquireShockwave();
     if (outerWave) {
       outerWave.active = true;
@@ -700,6 +1005,8 @@ export class ArenaRenderer {
   }
 
   public spawnLevelUpBurst(x: number, y: number): void {
+    this.spawnExplosionFlash(x, y, 86, COLORS.playerAmber);
+
     const goldRing = this.acquireShockwave();
     if (goldRing) {
       goldRing.active = true;
@@ -820,6 +1127,8 @@ export class ArenaRenderer {
   }
 
   public spawnSupplyDropClaimBurst(x: number, y: number): void {
+    this.spawnExplosionFlash(x, y, SUPPLY_DROP_CAPTURE_RADIUS, COLORS.playerAmber);
+
     const ring = this.acquireShockwave();
     if (ring) {
       ring.active = true;
@@ -880,6 +1189,10 @@ export class ArenaRenderer {
     if (this.app) {
       this.app.destroy(true, { children: true });
       this.app = null;
+    }
+    if (this.atlas) {
+      this.atlas.destroy();
+      this.atlas = null;
     }
     if (this.host) {
       this.host.replaceChildren();
@@ -989,8 +1302,8 @@ export class ArenaRenderer {
     const viewH = this.app.screen.height;
     this.worldContainer.scale.set(this.zoom);
     this.worldContainer.position.set(
-      viewW * 0.5 - this.camX * this.zoom,
-      viewH * 0.5 - this.camY * this.zoom,
+      viewW * 0.5 - (this.camX + this.shakeOffsetX) * this.zoom,
+      viewH * 0.5 - (this.camY + this.shakeOffsetY) * this.zoom,
     );
   }
 
@@ -1621,7 +1934,9 @@ export class ArenaRenderer {
       }
 
       rig.chillRing.visible = z.slowed;
-      rig.bodyGraphic.tint = z.slowed ? 0x7dd3fc : 0xffffff;
+      const isFlashing = (this.hitFlashTimers.get(z.id) ?? 0) > 0;
+      rig.bodySprite.tint = isFlashing ? 0xffffff : z.slowed ? 0x7dd3fc : 0xffffff;
+      rig.bodyFlashSprite.visible = isFlashing;
 
       const showHp = z.maxHp > 0 && z.hp < z.maxHp;
       rig.hpGroup.visible = showHp;
@@ -1634,6 +1949,7 @@ export class ArenaRenderer {
     for (const [id, rig] of this.activeZombieRigs) {
       if (!seenIds.has(id)) {
         rig.container.visible = false;
+        rig.bodyFlashSprite.visible = false;
         this.freeZombieRigs.push(rig);
         this.activeZombieRigs.delete(id);
       }
@@ -1663,29 +1979,35 @@ export class ArenaRenderer {
 
       const weaponColor = STARTER_WEAPONS[player.weaponId].base.color;
       const isEnemy = player.isEnemy === true;
+      const isDowned = player.lifeState === 'downed';
+      const isAlive = player.lifeState === 'alive';
       const bodyColor = isEnemy ? COLORS.enemyPvpCrimson : weaponColor;
       const evolvedId = player.evolvedWeaponId ?? null;
+      const rigVariant: SurvivorTextureKey = isDowned
+        ? 'downed'
+        : isEnemy
+          ? 'enemy'
+          : player.isLocal
+            ? 'local'
+            : 'ally';
 
       if (
         rig.lastWeaponId !== player.weaponId ||
         rig.lastEvolvedWeaponId !== evolvedId ||
         rig.lastBodyColor !== bodyColor ||
-        rig.lastIsLocal !== player.isLocal ||
-        rig.lastIsEnemy !== isEnemy
+        rig.lastRigVariant !== rigVariant
       ) {
         this.redrawPlayerRigGeometry(
           rig,
           player.weaponId,
           evolvedId,
           bodyColor,
-          player.isLocal,
-          isEnemy,
+          rigVariant,
         );
         rig.lastWeaponId = player.weaponId;
         rig.lastEvolvedWeaponId = evolvedId;
         rig.lastBodyColor = bodyColor;
-        rig.lastIsLocal = player.isLocal;
-        rig.lastIsEnemy = isEnemy;
+        rig.lastRigVariant = rigVariant;
       }
 
       if (rig.lastNickname !== player.nickname) {
@@ -1694,8 +2016,21 @@ export class ArenaRenderer {
       }
       rig.nameText.tint = isEnemy ? 0xfda4af : 0xffffff;
 
-      const isDowned = player.lifeState === 'downed';
-      const isAlive = player.lifeState === 'alive';
+      let recoil = this.weaponRecoilOffsets.get(player.id) ?? 0;
+      if (recoil > 0) {
+        recoil *= Math.exp(-24 * dt);
+        if (recoil < 0.05) {
+          this.weaponRecoilOffsets.delete(player.id);
+          recoil = 0;
+        } else {
+          this.weaponRecoilOffsets.set(player.id, recoil);
+        }
+      }
+      rig.weaponSprite.position.set(WEAPON_MOUNT_X - recoil, WEAPON_MOUNT_Y);
+
+      const isFlashing = (this.hitFlashTimers.get(player.id) ?? 0) > 0;
+      rig.bodyFlashSprite.visible = isFlashing;
+
       rig.dashAura.visible = !isDowned && player.dashing;
       rig.hitboxDot.visible = player.isLocal && isAlive;
 
@@ -1708,7 +2043,7 @@ export class ArenaRenderer {
       this.syncPlayerSubWeapons(rig, player, isAlive);
 
       if (isDowned) {
-        rig.container.alpha = 0.72;
+        rig.container.alpha = 0.76;
         rig.reviveZoneRing.visible = true;
         rig.reviveZoneRing.alpha = 0.55 + 0.35 * Math.sin(this.animTimeSec * 6.5);
 
@@ -1768,6 +2103,7 @@ export class ArenaRenderer {
     for (const [id, rig] of this.activePlayerRigs) {
       if (!seenIds.has(id)) {
         rig.container.visible = false;
+        rig.bodyFlashSprite.visible = false;
         this.freePlayerRigs.push(rig);
         this.activePlayerRigs.delete(id);
         this.dashTrailCooldowns.delete(id);
@@ -1825,7 +2161,8 @@ export class ArenaRenderer {
         pooled.railCore.visible = true;
 
         const scale = Math.max(0.7, bullet.radius / 6);
-        pooled.railHalo.scale.set(scale);
+        pooled.railHalo.scale.set(scale * 1.15, scale * 0.44);
+        pooled.railHalo.alpha = 0.72;
         pooled.railBody.scale.set(scale);
         pooled.railCore.scale.set(scale);
         pooled.railHalo.tint = color;
@@ -1844,15 +2181,15 @@ export class ArenaRenderer {
         pooled.roundHalo.tint = color;
 
         if (isEnemyBullet) {
-          pooled.roundHalo.scale.set(scale * 1.25);
-          pooled.roundHalo.alpha = 0.56;
+          pooled.roundHalo.scale.set(scale * 0.92);
+          pooled.roundHalo.alpha = 0.72;
           pooled.roundRim.visible = true;
           pooled.roundRim.scale.set(scale);
           pooled.roundRim.tint = color;
           pooled.roundCore.scale.set(scale * 1.15);
         } else {
-          pooled.roundHalo.scale.set(scale);
-          pooled.roundHalo.alpha = 0.28;
+          pooled.roundHalo.scale.set(scale * 0.78);
+          pooled.roundHalo.alpha = 0.56;
           pooled.roundRim.visible = false;
           pooled.roundCore.scale.set(scale);
         }
@@ -1868,6 +2205,22 @@ export class ArenaRenderer {
   }
 
   private stepFx(dt: number): void {
+    for (const [id, rem] of this.hitFlashTimers) {
+      const next = rem - dt;
+      if (next <= 0) {
+        this.hitFlashTimers.delete(id);
+      } else {
+        this.hitFlashTimers.set(id, next);
+      }
+    }
+
+    if (this.shakeIntensity > 0) {
+      this.shakeIntensity *= Math.exp(-15 * dt);
+      if (this.shakeIntensity < 0.1) {
+        this.shakeIntensity = 0;
+      }
+    }
+
     for (const ghost of this.afterimagePool) {
       if (!ghost.active) {
         continue;
@@ -1890,12 +2243,30 @@ export class ArenaRenderer {
       flash.ageSec += dt;
       if (flash.ageSec >= flash.lifetimeSec) {
         flash.active = false;
-        flash.graphic.visible = false;
+        flash.container.visible = false;
         continue;
       }
       const t = 1 - flash.ageSec / flash.lifetimeSec;
-      flash.graphic.alpha = t;
-      flash.graphic.scale.set(0.65 + 0.55 * t);
+      flash.container.alpha = t;
+      flash.container.scale.set(0.65 + 0.55 * t);
+    }
+
+    for (const flash of this.explosionFlashPool) {
+      if (!flash.active) {
+        continue;
+      }
+      flash.ageSec += dt;
+      if (flash.ageSec >= flash.lifetimeSec) {
+        flash.active = false;
+        flash.sprite.visible = false;
+        continue;
+      }
+      const p = flash.ageSec / flash.lifetimeSec;
+      const eased = 1 - (1 - p) * (1 - p);
+      flash.sprite.scale.set(
+        flash.startScale + (flash.endScale - flash.startScale) * eased,
+      );
+      flash.sprite.alpha = (1 - p) * (1 - p) * 0.92;
     }
 
     const drag = Math.exp(-7.5 * dt);
@@ -1916,6 +2287,27 @@ export class ArenaRenderer {
       const t = 1 - spark.ageSec / spark.lifetimeSec;
       spark.graphic.position.set(spark.x, spark.y);
       spark.graphic.alpha = t;
+    }
+
+    const shellDrag = Math.exp(-5.8 * dt);
+    for (const shell of this.shellCasingPool) {
+      if (!shell.active) {
+        continue;
+      }
+      shell.ageSec += dt;
+      if (shell.ageSec >= shell.lifetimeSec) {
+        shell.active = false;
+        shell.graphic.visible = false;
+        continue;
+      }
+      shell.vx *= shellDrag;
+      shell.vy *= shellDrag;
+      shell.x += shell.vx * dt;
+      shell.y += shell.vy * dt;
+      shell.graphic.position.set(shell.x, shell.y);
+      shell.graphic.rotation += shell.vr * dt;
+      const p = shell.ageSec / shell.lifetimeSec;
+      shell.graphic.alpha = p > 0.6 ? clamp((1 - p) / 0.4, 0, 1) * 0.92 : 0.92;
     }
 
     for (const wave of this.shockwavePool) {
@@ -1948,6 +2340,44 @@ export class ArenaRenderer {
       const flicker = 0.82 + 0.18 * Math.sin(this.animTimeSec * 48 + bolt.ageSec * 30);
       bolt.graphic.alpha = t * flicker;
     }
+
+    for (const decal of this.decalPool) {
+      if (!decal.active) {
+        continue;
+      }
+      decal.ageSec += dt;
+      if (decal.ageSec >= DECAL_HOLD_SEC + DECAL_FADE_SEC) {
+        decal.active = false;
+        decal.sprite.visible = false;
+        continue;
+      }
+      if (decal.ageSec > DECAL_HOLD_SEC) {
+        const fadeT = 1 - (decal.ageSec - DECAL_HOLD_SEC) / DECAL_FADE_SEC;
+        decal.sprite.alpha = decal.baseAlpha * clamp(fadeT, 0, 1);
+      }
+    }
+
+    for (const ft of this.floatingTextPool) {
+      if (!ft.active) {
+        continue;
+      }
+      ft.ageSec += dt;
+      if (ft.ageSec >= ft.lifetimeSec) {
+        ft.active = false;
+        ft.text.visible = false;
+        continue;
+      }
+      const p = ft.ageSec / ft.lifetimeSec;
+      ft.x += ft.vx * dt;
+      ft.y += ft.vy * dt;
+      ft.vy *= Math.exp(-2.4 * dt);
+      ft.text.position.set(ft.x, ft.y);
+
+      const popT = clamp(ft.ageSec / 0.14, 0, 1);
+      const scale = ft.peakScale + (ft.baseScale - ft.peakScale) * popT;
+      ft.text.scale.set(scale);
+      ft.text.alpha = p > 0.58 ? clamp((1 - p) / 0.42, 0, 1) : 1;
+    }
   }
 
   private spawnAfterimage(x: number, y: number, color: number): void {
@@ -1967,6 +2397,21 @@ export class ArenaRenderer {
   }
 
   private prewarmPools(): void {
+    const haloTex = this.atlas?.glowHalo ?? Texture.EMPTY;
+
+    for (let i = 0; i < MAX_DECALS; i++) {
+      const sprite = new Sprite(Texture.EMPTY);
+      sprite.anchor.set(0.5, 0.5);
+      sprite.visible = false;
+      this.decalLayer.addChild(sprite);
+      this.decalPool.push({
+        sprite,
+        active: false,
+        ageSec: 0,
+        baseAlpha: 0.78,
+      });
+    }
+
     for (let i = 0; i < 96; i++) {
       this.bulletPool.push(this.createPooledBullet());
     }
@@ -2016,17 +2461,64 @@ export class ArenaRenderer {
     }
 
     for (let i = 0; i < 36; i++) {
+      const container = new Container();
+      container.visible = false;
+
+      const halo = new Sprite(haloTex);
+      halo.anchor.set(0.5, 0.5);
+      halo.position.set(6, 0);
+      halo.scale.set(0.62);
+      halo.alpha = 0.72;
+      halo.blendMode = 'add';
+
       const g = new Graphics();
       g.ellipse(8, 0, 12, 6).fill({ color: 0xffffff, alpha: 0.75 });
       g.ellipse(5, 0, 7, 3).fill({ color: 0xffffff, alpha: 1 });
       g.blendMode = 'add';
-      g.visible = false;
-      this.fxLayer.addChild(g);
+
+      container.addChild(halo, g);
+      this.fxLayer.addChild(container);
       this.muzzleFlashPool.push({
+        container,
+        halo,
         graphic: g,
         active: false,
         ageSec: 0,
         lifetimeSec: 0.065,
+      });
+    }
+
+    for (let i = 0; i < MAX_EXPLOSION_FLASHES; i++) {
+      const sprite = new Sprite(haloTex);
+      sprite.anchor.set(0.5, 0.5);
+      sprite.blendMode = 'add';
+      sprite.visible = false;
+      this.fxLayer.addChild(sprite);
+      this.explosionFlashPool.push({
+        sprite,
+        active: false,
+        ageSec: 0,
+        lifetimeSec: 0.18,
+        startScale: 1,
+        endScale: 2,
+      });
+    }
+
+    for (let i = 0; i < MAX_SHELL_CASINGS; i++) {
+      const g = new Graphics();
+      g.roundRect(-2.4, -1.1, 4.8, 2.2, 0.6).fill({ color: 0xffffff, alpha: 0.96 });
+      g.visible = false;
+      this.fxLayer.addChild(g);
+      this.shellCasingPool.push({
+        graphic: g,
+        active: false,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        vr: 0,
+        ageSec: 0,
+        lifetimeSec: 0.55,
       });
     }
 
@@ -2075,6 +2567,52 @@ export class ArenaRenderer {
         active: false,
         ageSec: 0,
         lifetimeSec: 0.28,
+      });
+    }
+
+    for (let i = 0; i < MAX_FLOATING_TEXTS; i++) {
+      const text = new Text({
+        text: '',
+        style: DAMAGE_NUMBER_STYLES.normal,
+        resolution: 2,
+      });
+      text.anchor.set(0.5, 0.5);
+      text.visible = false;
+      this.floatingTextLayer.addChild(text);
+      this.floatingTextPool.push({
+        text,
+        active: false,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        ageSec: 0,
+        lifetimeSec: 0.72,
+        baseScale: 1,
+        peakScale: 1.2,
+      });
+    }
+
+    for (let i = 0; i < MAX_EDGE_INDICATORS; i++) {
+      const container = new Container();
+      container.visible = false;
+
+      const chevron = new Graphics();
+      const label = new Text({
+        text: '',
+        style: EDGE_INDICATOR_STYLE,
+        resolution: 2,
+      });
+      label.anchor.set(0.5, 0.5);
+
+      container.addChild(chevron, label);
+      this.edgeIndicatorLayer.addChild(container);
+      this.edgeIndicatorPool.push({
+        container,
+        chevron,
+        label,
+        lastColor: -1,
+        lastLabel: '',
       });
     }
   }
@@ -2293,9 +2831,10 @@ export class ArenaRenderer {
   private createPooledBullet(): PooledBullet {
     const container = new Container();
     container.visible = false;
+    const haloTex = this.atlas?.glowHalo ?? Texture.EMPTY;
 
-    const roundHalo = new Graphics();
-    roundHalo.circle(0, 0, BULLET_BASE_RADIUS * 2.15).fill({ color: 0xffffff, alpha: 0.5 });
+    const roundHalo = new Sprite(haloTex);
+    roundHalo.anchor.set(0.5, 0.5);
     roundHalo.blendMode = 'add';
 
     const roundRim = new Graphics();
@@ -2312,16 +2851,8 @@ export class ArenaRenderer {
     const roundCore = new Graphics();
     roundCore.circle(0, 0, BULLET_BASE_RADIUS * 0.58).fill({ color: 0xffffff, alpha: 1 });
 
-    const railHalo = new Graphics();
-    railHalo
-      .roundRect(
-        -RAIL_BASE_HALF_LENGTH * 1.35,
-        -RAIL_BASE_HALF_WIDTH * 1.9,
-        RAIL_BASE_HALF_LENGTH * 2.7,
-        RAIL_BASE_HALF_WIDTH * 3.8,
-        RAIL_BASE_HALF_WIDTH * 1.8,
-      )
-      .fill({ color: 0xffffff, alpha: 0.34 });
+    const railHalo = new Sprite(haloTex);
+    railHalo.anchor.set(0.5, 0.5);
     railHalo.blendMode = 'add';
 
     const railBody = new Graphics();
@@ -2378,9 +2909,17 @@ export class ArenaRenderer {
     secondaryAuraGraphic.visible = false;
     const chillRing = new Graphics();
     const hullGroup = new Container();
-    const bodyGraphic = new Graphics();
+    const bodySprite = new Sprite(Texture.EMPTY);
+    bodySprite.anchor.set(0.5, 0.5);
 
-    hullGroup.addChild(bodyGraphic);
+    const bodyFlashSprite = new Sprite(Texture.EMPTY);
+    bodyFlashSprite.anchor.set(0.5, 0.5);
+    bodyFlashSprite.blendMode = 'add';
+    bodyFlashSprite.tint = 0xffffff;
+    bodyFlashSprite.alpha = 0.95;
+    bodyFlashSprite.visible = false;
+
+    hullGroup.addChild(bodySprite, bodyFlashSprite);
 
     const hpGroup = new Container();
     hpGroup.visible = false;
@@ -2405,7 +2944,8 @@ export class ArenaRenderer {
       secondaryAuraGraphic,
       chillRing,
       hullGroup,
-      bodyGraphic,
+      bodySprite,
+      bodyFlashSprite,
       hpGroup,
       hpBarBg,
       hpBarFill,
@@ -2419,17 +2959,12 @@ export class ArenaRenderer {
 
   private redrawZombieRigGeometry(rig: PooledZombieRig, z: RenderZombieState): void {
     const r = Math.max(8, z.radius);
-    let fillColor: number = ZOMBIE_DEFS.shambler.color;
     let accentColor: number = ZOMBIE_DEFS.shambler.accentColor;
 
     if (z.isBoss && isBossArchetype(z.archetype)) {
-      const def = BOSS_DEFS[z.archetype];
-      fillColor = def.color;
-      accentColor = def.accentColor;
+      accentColor = BOSS_DEFS[z.archetype].accentColor;
     } else if (isZombieArchetype(z.archetype)) {
-      const def = ZOMBIE_DEFS[z.archetype];
-      fillColor = def.color;
-      accentColor = def.accentColor;
+      accentColor = ZOMBIE_DEFS[z.archetype].accentColor;
     }
 
     rig.shadowGraphic.clear();
@@ -2450,7 +2985,6 @@ export class ArenaRenderer {
       rig.auraGraphic.visible = true;
 
       if (isPhase2) {
-        // Intensified pulsing crimson/magenta Phase 2 rage aura
         rig.auraGraphic
           .circle(0, 0, r + 14)
           .fill({ color: COLORS.enemyPvpCrimson, alpha: 0.16 })
@@ -2478,7 +3012,6 @@ export class ArenaRenderer {
         }
         rig.secondaryAuraGraphic.fill({ color: COLORS.enemyPvpCrimson, alpha: 0.95 });
       } else if (z.archetype === 'plague_archon') {
-        // Counter-rotating arcane halo rings
         rig.auraGraphic
           .circle(0, 0, r + 14)
           .fill({ color: accentColor, alpha: 0.08 })
@@ -2501,7 +3034,6 @@ export class ArenaRenderer {
           .circle(0, 0, r + 6)
           .stroke({ color: accentColor, width: 1.5, alpha: 0.65 });
       } else if (z.archetype === 'broodmother') {
-        // Rotating outer spore ring
         rig.auraGraphic
           .circle(0, 0, r + 10)
           .fill({ color: accentColor, alpha: 0.08 })
@@ -2512,7 +3044,6 @@ export class ArenaRenderer {
         }
         rig.auraGraphic.fill({ color: 0xd9f99d, alpha: 0.92 });
       } else {
-        // Siege Behemoth perimeter ring
         rig.auraGraphic
           .circle(0, 0, r + 8)
           .fill({ color: accentColor, alpha: 0.08 })
@@ -2535,13 +3066,22 @@ export class ArenaRenderer {
       rig.auraGraphic.visible = false;
     }
 
-    const g = rig.bodyGraphic;
-    g.clear();
-
-    if (z.isBoss && isBossArchetype(z.archetype)) {
-      this.drawBossSilhouette(g, z.archetype, r, fillColor, accentColor);
-    } else {
-      this.drawZombieSilhouette(g, z.archetype, r, fillColor, accentColor);
+    if (this.atlas) {
+      let tex: Texture;
+      let spriteScale: number;
+      if (z.isBoss && isBossArchetype(z.archetype)) {
+        const bossSet = this.atlas.bosses[z.archetype];
+        tex = z.bossPhase === 2 ? bossSet.phase2 : bossSet.phase1;
+        spriteScale = r / BOSS_ATLAS_BASE_RADIUS;
+      } else {
+        const arch = isZombieArchetype(z.archetype) ? z.archetype : 'shambler';
+        tex = this.atlas.zombies[arch];
+        spriteScale = r / ZOMBIE_ATLAS_BASE_RADIUS;
+      }
+      rig.bodySprite.texture = tex;
+      rig.bodySprite.scale.set(spriteScale);
+      rig.bodyFlashSprite.texture = tex;
+      rig.bodyFlashSprite.scale.set(spriteScale);
     }
 
     // Mini HP bar above zombie
@@ -2562,267 +3102,6 @@ export class ArenaRenderer {
     rig.hpBarFill.position.set(-barW * 0.5 + 1, 1);
   }
 
-  private drawZombieSilhouette(
-    g: Graphics,
-    archetype: ZombieArchetype | BossArchetype,
-    r: number,
-    fillColor: number,
-    accentColor: number,
-  ): void {
-    switch (archetype) {
-      case 'sprinter': {
-        // Lean angled cyan-streaked dart/chevron pointing along +X
-        g.poly(
-          [
-            r * 1.28,
-            0,
-            -r * 0.72,
-            -r * 0.86,
-            -r * 0.3,
-            0,
-            -r * 0.72,
-            r * 0.86,
-          ],
-          true,
-        )
-          .fill({ color: fillColor })
-          .stroke({ color: accentColor, width: 2, alpha: 0.95 });
-        g.poly([r * 0.78, 0, -r * 0.36, -r * 0.38, -r * 0.14, 0, -r * 0.36, r * 0.38], true).fill(
-          { color: accentColor, alpha: 0.85 },
-        );
-        break;
-      }
-      case 'brute': {
-        // Heavy armored octagon with bright orange core & shoulder plates
-        const pts: number[] = [];
-        for (let i = 0; i < 8; i++) {
-          const a = (Math.PI * 2 * i) / 8 + Math.PI / 8;
-          pts.push(Math.cos(a) * r, Math.sin(a) * r);
-        }
-        g.poly(pts, true)
-          .fill({ color: fillColor })
-          .stroke({ color: accentColor, width: 3, alpha: 0.95 });
-
-        // Shoulder armor plates
-        g.roundRect(-r * 0.45, -r * 0.92, r * 0.75, r * 0.36, 3)
-          .roundRect(-r * 0.45, r * 0.56, r * 0.75, r * 0.36, 3)
-          .fill({ color: 0x431407 })
-          .stroke({ color: accentColor, width: 1.5, alpha: 0.9 });
-
-        // Bright orange reactor core & forward visor
-        g.circle(0, 0, r * 0.34).fill({ color: accentColor, alpha: 0.95 });
-        g.circle(r * 0.08, 0, r * 0.16).fill({ color: 0xfef08a, alpha: 0.95 });
-        break;
-      }
-      case 'spitter': {
-        // Hunched lime-green body with glowing acid-green sac
-        g.ellipse(r * 0.12, 0, r * 0.88, r * 0.78)
-          .fill({ color: fillColor })
-          .stroke({ color: accentColor, width: 2, alpha: 0.92 });
-        g.circle(-r * 0.35, 0, r * 0.54)
-          .fill({ color: accentColor, alpha: 0.9 })
-          .stroke({ color: 0x1a2e05, width: 1.5 });
-        g.circle(-r * 0.35, 0, r * 0.25).fill({ color: 0xd9f99d, alpha: 0.95 });
-        g.circle(r * 0.72, -r * 0.2, 2.5)
-          .circle(r * 0.72, r * 0.2, 2.5)
-          .fill({ color: 0xfef08a });
-        break;
-      }
-      case 'bloater': {
-        // Swollen yellow-green orb (pulses in syncZombies)
-        g.circle(0, 0, r)
-          .fill({ color: fillColor })
-          .stroke({ color: accentColor, width: 2.3, alpha: 0.95 });
-        g.circle(-r * 0.28, -r * 0.32, r * 0.34)
-          .circle(r * 0.25, r * 0.28, r * 0.3)
-          .circle(-r * 0.18, r * 0.36, r * 0.22)
-          .fill({ color: 0xa3e635, alpha: 0.85 });
-        g.circle(0, 0, r * 0.32).fill({ color: accentColor, alpha: 0.9 });
-        break;
-      }
-      case 'mortar_husk': {
-        // Bulky dark-purple shell with glowing violet mortar barrel/back
-        const pts: number[] = [];
-        for (let i = 0; i < 6; i++) {
-          const a = (Math.PI * 2 * i) / 6;
-          pts.push(Math.cos(a) * r, Math.sin(a) * r);
-        }
-        g.poly(pts, true)
-          .fill({ color: fillColor })
-          .stroke({ color: accentColor, width: 2.5, alpha: 0.95 });
-        g.circle(-r * 0.12, 0, r * 0.56)
-          .fill({ color: 0x2e1065 })
-          .stroke({ color: accentColor, width: 2 });
-        g.circle(-r * 0.12, 0, r * 0.28).fill({ color: 0xe9d5ff, alpha: 0.95 });
-        break;
-      }
-      case 'necro_lich': {
-        // Floating violet diamond (rhombus) with bright magenta inner rune
-        g.poly([r * 1.2, 0, 0, r * 0.92, -r * 1.2, 0, 0, -r * 0.92], true)
-          .fill({ color: fillColor })
-          .stroke({ color: accentColor, width: 2.2, alpha: 0.96 });
-        g.poly([r * 0.56, 0, 0, r * 0.42, -r * 0.56, 0, 0, -r * 0.42], true).fill({
-          color: 0xf0abfc,
-          alpha: 0.92,
-        });
-        g.circle(r * 0.32, 0, 2.5).fill({ color: 0xffffff });
-        break;
-      }
-      case 'shambler':
-      default: {
-        // Jagged dark-green circle with bright lime bio-nodes
-        const pts: number[] = [];
-        const spikes = 12;
-        for (let i = 0; i < spikes; i++) {
-          const a = (Math.PI * 2 * i) / spikes;
-          const rad = r * (i % 2 === 0 ? 1.04 : 0.82);
-          pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
-        }
-        g.poly(pts, true)
-          .fill({ color: fillColor })
-          .stroke({ color: accentColor, width: 2, alpha: 0.92 });
-        g.circle(-r * 0.25, -r * 0.28, Math.max(2.5, r * 0.2))
-          .circle(-r * 0.22, r * 0.3, Math.max(2.2, r * 0.17))
-          .circle(r * 0.12, -r * 0.06, Math.max(2.2, r * 0.16))
-          .fill({ color: accentColor, alpha: 0.92 });
-        g.circle(r * 0.55, -r * 0.22, 2.2)
-          .circle(r * 0.55, r * 0.22, 2.2)
-          .fill({ color: 0xfef08a });
-        break;
-      }
-    }
-  }
-
-  private drawBossSilhouette(
-    g: Graphics,
-    archetype: BossArchetype,
-    r: number,
-    fillColor: number,
-    accentColor: number,
-  ): void {
-    if (archetype === 'siege_behemoth') {
-      // Heavy dark-iron octagonal chassis with twin orange molten vents + front battering shields
-      const pts: number[] = [];
-      for (let i = 0; i < 8; i++) {
-        const a = (Math.PI * 2 * i) / 8 + Math.PI / 8;
-        pts.push(Math.cos(a) * r, Math.sin(a) * r);
-      }
-      g.poly(pts, true)
-        .fill({ color: 0x1f2937 })
-        .stroke({ color: 0x64748b, width: 3.5, alpha: 0.95 });
-
-      // Inner armored iron plating
-      const innerPts: number[] = [];
-      for (let i = 0; i < 8; i++) {
-        const a = (Math.PI * 2 * i) / 8 + Math.PI / 8;
-        innerPts.push(Math.cos(a) * r * 0.72, Math.sin(a) * r * 0.72);
-      }
-      g.poly(innerPts, true)
-        .fill({ color: 0x111827 })
-        .stroke({ color: accentColor, width: 2, alpha: 0.85 });
-
-      // Twin orange molten vents on flanks
-      g.roundRect(-r * 0.55, -r * 0.74, r * 0.58, r * 0.28, 4)
-        .roundRect(-r * 0.55, r * 0.46, r * 0.58, r * 0.28, 4)
-        .fill({ color: 0x431407 })
-        .stroke({ color: accentColor, width: 1.8, alpha: 0.95 });
-      g.roundRect(-r * 0.46, -r * 0.66, r * 0.4, r * 0.12, 2)
-        .roundRect(-r * 0.46, r * 0.54, r * 0.4, r * 0.12, 2)
-        .fill({ color: 0xfef08a, alpha: 0.96 });
-
-      // Front battering shields along +X
-      g.poly(
-        [
-          r * 0.52,
-          -r * 0.76,
-          r * 1.06,
-          -r * 0.46,
-          r * 1.08,
-          -r * 0.08,
-          r * 0.56,
-          -r * 0.16,
-        ],
-        true,
-      )
-        .poly(
-          [
-            r * 0.52,
-            r * 0.76,
-            r * 1.06,
-            r * 0.46,
-            r * 1.08,
-            r * 0.08,
-            r * 0.56,
-            r * 0.16,
-          ],
-          true,
-        )
-        .fill({ color: 0x334155 })
-        .stroke({ color: accentColor, width: 2.6, alpha: 0.98 });
-
-      // Molten reactor core
-      g.circle(-r * 0.04, 0, r * 0.28).fill({ color: accentColor, alpha: 0.95 });
-      g.circle(-r * 0.04, 0, r * 0.13).fill({ color: 0xfef08a, alpha: 0.98 });
-      return;
-    }
-
-    if (archetype === 'plague_archon') {
-      // Floating violet geometric diamond/star with bright magenta core
-      const pts: number[] = [];
-      for (let i = 0; i < 8; i++) {
-        const a = (Math.PI * 2 * i) / 8;
-        const rad = i % 2 === 0 ? r * 1.16 : r * 0.6;
-        pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
-      }
-      g.poly(pts, true)
-        .fill({ color: fillColor })
-        .stroke({ color: accentColor, width: 3.4, alpha: 0.98 });
-
-      // Inner rotated geometric diamond
-      g.poly([r * 0.68, 0, 0, r * 0.56, -r * 0.68, 0, 0, -r * 0.56], true)
-        .fill({ color: 0x2e1065 })
-        .stroke({ color: 0xe879f9, width: 2.2, alpha: 0.95 });
-
-      // Bright magenta core
-      g.circle(0, 0, r * 0.3).fill({ color: 0xe879f9, alpha: 0.95 });
-      g.circle(0, 0, r * 0.16).fill({ color: 0xf5d0fe, alpha: 0.98 });
-      g.circle(0, 0, r * 0.07).fill({ color: 0xffffff, alpha: 1 });
-      return;
-    }
-
-    // broodmother: large organic toxic-green matriarch body with 6 glowing spore bulbs + acid core
-    const pts: number[] = [];
-    for (let i = 0; i < 12; i++) {
-      const a = (Math.PI * 2 * i) / 12;
-      const rad = i % 2 === 0 ? r * 1.04 : r * 0.86;
-      pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
-    }
-    g.poly(pts, true)
-      .fill({ color: fillColor })
-      .stroke({ color: accentColor, width: 3.4, alpha: 0.98 });
-
-    // Inner organic carapace
-    g.circle(0, 0, r * 0.64)
-      .fill({ color: 0x14532d, alpha: 0.9 })
-      .stroke({ color: 0x22c55e, width: 1.5, alpha: 0.65 });
-
-    // 6 glowing spore bulbs around the rim
-    for (let i = 0; i < 6; i++) {
-      const a = (Math.PI * 2 * i) / 6;
-      const bx = Math.cos(a) * r * 0.76;
-      const by = Math.sin(a) * r * 0.76;
-      g.circle(bx, by, r * 0.2)
-        .fill({ color: accentColor, alpha: 0.95 })
-        .stroke({ color: 0x052e16, width: 1.6 });
-      g.circle(bx, by, r * 0.09).fill({ color: 0xd9f99d, alpha: 0.98 });
-    }
-
-    // Pulsing acid core
-    g.circle(0, 0, r * 0.34).fill({ color: 0x22c55e, alpha: 0.92 });
-    g.circle(0, 0, r * 0.2).fill({ color: 0xd9f99d, alpha: 0.96 });
-    g.circle(0, 0, r * 0.08).fill({ color: 0xffffff, alpha: 0.98 });
-  }
-
   private acquirePlayerRig(): PooledPlayerRig {
     const reused = this.freePlayerRigs.pop();
     if (reused) {
@@ -2830,6 +3109,9 @@ export class ArenaRenderer {
     }
 
     const container = new Container();
+
+    const shadowGraphic = new Graphics();
+    shadowGraphic.circle(2, 3, PLAYER_VISUAL_RADIUS).fill({ color: 0x04060a, alpha: 0.45 });
 
     const reviveZoneRing = new Graphics();
     reviveZoneRing
@@ -2873,8 +3155,43 @@ export class ArenaRenderer {
     dashAura.blendMode = 'add';
     dashAura.visible = false;
 
-    const bodyGraphic = new Graphics();
-    const weaponGraphic = new Graphics();
+    const evolvedCrestGraphic = new Graphics();
+    const crestR = PLAYER_VISUAL_RADIUS + 3.4;
+    evolvedCrestGraphic
+      .circle(0, 0, PLAYER_VISUAL_RADIUS + 1.8)
+      .stroke({ color: COLORS.playerAmber, width: 1.2, alpha: 0.44 })
+      .moveTo(Math.cos(Math.PI * 0.36) * crestR, Math.sin(Math.PI * 0.36) * crestR)
+      .arc(0, 0, crestR, Math.PI * 0.36, Math.PI * 0.85)
+      .moveTo(Math.cos(-Math.PI * 0.85) * crestR, Math.sin(-Math.PI * 0.85) * crestR)
+      .arc(0, 0, crestR, -Math.PI * 0.85, -Math.PI * 0.36)
+      .stroke({ color: COLORS.playerAmber, width: 2, alpha: 0.9 })
+      .poly(
+        [
+          -PLAYER_VISUAL_RADIUS - 5,
+          0,
+          -PLAYER_VISUAL_RADIUS - 0.5,
+          -4,
+          -PLAYER_VISUAL_RADIUS - 0.5,
+          4,
+        ],
+        true,
+      )
+      .fill({ color: COLORS.playerAmber, alpha: 0.92 });
+    evolvedCrestGraphic.visible = false;
+
+    const bodySprite = new Sprite(Texture.EMPTY);
+    bodySprite.anchor.set(0.5, 0.5);
+
+    const bodyFlashSprite = new Sprite(Texture.EMPTY);
+    bodyFlashSprite.anchor.set(0.5, 0.5);
+    bodyFlashSprite.blendMode = 'add';
+    bodyFlashSprite.tint = 0xffffff;
+    bodyFlashSprite.alpha = 0.95;
+    bodyFlashSprite.visible = false;
+
+    const weaponSprite = new Sprite(Texture.EMPTY);
+    weaponSprite.anchor.set(0.18, 0.5);
+    weaponSprite.position.set(WEAPON_MOUNT_X, WEAPON_MOUNT_Y);
 
     const hitboxDot = new Graphics();
     hitboxDot
@@ -2884,7 +3201,7 @@ export class ArenaRenderer {
       .fill({ color: 0xffffff, alpha: 0.92 });
     hitboxDot.visible = false;
 
-    hullGroup.addChild(dashAura, bodyGraphic, weaponGraphic);
+    hullGroup.addChild(dashAura, evolvedCrestGraphic, bodySprite, bodyFlashSprite, weaponSprite);
 
     const hudGroup = new Container();
     hudGroup.position.set(0, -PLAYER_VISUAL_RADIUS - 10);
@@ -2912,6 +3229,7 @@ export class ArenaRenderer {
 
     hudGroup.addChild(nameText, hpBarBg, hpBarFill, shieldBarFill);
     container.addChild(
+      shadowGraphic,
       reviveZoneRing,
       reviveProgressArc,
       shieldHalo,
@@ -2924,6 +3242,7 @@ export class ArenaRenderer {
 
     return {
       container,
+      shadowGraphic,
       reviveZoneRing,
       reviveProgressArc,
       shieldHalo,
@@ -2932,8 +3251,10 @@ export class ArenaRenderer {
       droneGraphic,
       hullGroup,
       dashAura,
-      bodyGraphic,
-      weaponGraphic,
+      evolvedCrestGraphic,
+      bodySprite,
+      bodyFlashSprite,
+      weaponSprite,
       hitboxDot,
       hudGroup,
       nameText,
@@ -2943,8 +3264,7 @@ export class ArenaRenderer {
       lastWeaponId: null,
       lastEvolvedWeaponId: null,
       lastBodyColor: -1,
-      lastIsLocal: false,
-      lastIsEnemy: false,
+      lastRigVariant: null,
       lastNickname: '',
       lastReviveProgress: -1,
     };
@@ -3039,147 +3359,256 @@ export class ArenaRenderer {
     weaponId: WeaponId,
     evolvedWeaponId: EvolvedWeaponId | null,
     bodyColor: number,
-    isLocal: boolean,
-    isEnemy: boolean,
+    rigVariant: SurvivorTextureKey,
   ): void {
-    const visorR = PLAYER_VISUAL_RADIUS - 5;
-    rig.bodyGraphic.clear();
-    rig.bodyGraphic
-      .circle(2, 3, PLAYER_VISUAL_RADIUS)
-      .fill({ color: 0x04060a, alpha: 0.45 });
+    if (this.atlas) {
+      const bodyTex = this.atlas.survivors[rigVariant];
+      rig.bodySprite.texture = bodyTex;
+      rig.bodyFlashSprite.texture = bodyTex;
 
-    if (isEnemy) {
-      rig.bodyGraphic
-        .circle(0, 0, PLAYER_VISUAL_RADIUS + 3.8)
-        .stroke({ color: COLORS.enemyPvpCrimson, width: 1.6, alpha: 0.78 })
-        .circle(0, 0, PLAYER_VISUAL_RADIUS)
-        .fill({ color: 0x25101a })
-        .stroke({ color: COLORS.enemyPvpCrimson, width: 2.6, alpha: 0.98 })
-        .moveTo(Math.cos(-0.68) * visorR, Math.sin(-0.68) * visorR)
-        .arc(0, 0, visorR, -0.68, 0.68)
-        .stroke({ color: COLORS.enemyPvpCrimson, width: 3.6, alpha: 0.95 })
-        .moveTo(Math.cos(-0.55) * visorR, Math.sin(-0.55) * visorR)
-        .arc(0, 0, visorR, -0.55, 0.55)
-        .stroke({ color: 0xfda4af, width: 1.5, alpha: 0.95 });
-    } else {
-      rig.bodyGraphic
-        .circle(0, 0, PLAYER_VISUAL_RADIUS)
-        .fill({ color: 0x162032 })
-        .stroke({ color: bodyColor, width: isLocal ? 2.8 : 2.2, alpha: 0.95 })
-        .moveTo(Math.cos(-0.65) * visorR, Math.sin(-0.65) * visorR)
-        .arc(0, 0, visorR, -0.65, 0.65)
-        .stroke({ color: 0xe2e8f0, width: 3, alpha: 0.9 });
+      const weaponKey: WeaponId | EvolvedWeaponId = evolvedWeaponId ?? weaponId;
+      rig.weaponSprite.texture = this.atlas.weapons[weaponKey];
     }
 
-    if (evolvedWeaponId !== null) {
-      const crestR = PLAYER_VISUAL_RADIUS + 3.2;
-      rig.bodyGraphic
-        .circle(0, 0, PLAYER_VISUAL_RADIUS + 1.8)
-        .stroke({ color: COLORS.playerAmber, width: 1.2, alpha: 0.42 })
-        .moveTo(Math.cos(Math.PI * 0.36) * crestR, Math.sin(Math.PI * 0.36) * crestR)
-        .arc(0, 0, crestR, Math.PI * 0.36, Math.PI * 0.85)
-        .moveTo(Math.cos(-Math.PI * 0.85) * crestR, Math.sin(-Math.PI * 0.85) * crestR)
-        .arc(0, 0, crestR, -Math.PI * 0.85, -Math.PI * 0.36)
-        .stroke({ color: COLORS.playerAmber, width: 2, alpha: 0.88 })
-        .poly(
-          [
-            -PLAYER_VISUAL_RADIUS - 5,
-            0,
-            -PLAYER_VISUAL_RADIUS - 0.5,
-            -4,
-            -PLAYER_VISUAL_RADIUS - 0.5,
-            4,
-          ],
-          true,
-        )
-        .fill({ color: COLORS.playerAmber, alpha: 0.92 });
-    }
-
+    rig.evolvedCrestGraphic.visible = evolvedWeaponId !== null;
     rig.dashAura.tint = bodyColor;
+  }
 
-    const barrelColor = STARTER_WEAPONS[weaponId].base.color;
-    rig.weaponGraphic.clear();
-    if (evolvedWeaponId === 'ricochet_minigun') {
-      rig.weaponGraphic
-        .roundRect(6, -6, 15, 12, 2.5)
-        .fill({ color: 0x1e293b })
-        .stroke({ color: COLORS.playerAmber, width: 1.5 })
-        .rect(17, -4.5, 13, 3)
-        .rect(17, 1.5, 13, 3)
-        .fill({ color: 0x334155 })
-        .stroke({ color: barrelColor, width: 1.1 })
-        .rect(26, -4.5, 5, 3)
-        .rect(26, 1.5, 5, 3)
-        .fill({ color: barrelColor })
-        .rect(17, -5.5, 3, 11)
-        .fill({ color: COLORS.playerAmber });
-    } else if (evolvedWeaponId === 'hellfire_dragons_breath') {
-      rig.weaponGraphic
-        .roundRect(7, -6, 15, 12, 2.5)
-        .fill({ color: 0x1e293b })
-        .stroke({ color: COLORS.playerAmber, width: 1.6 })
-        .poly([20, -6, 30, -8.5, 30, 8.5, 20, 6], true)
-        .fill({ color: 0xf97316 })
-        .stroke({ color: COLORS.playerAmber, width: 1.5 })
-        .rect(22, -3.5, 7, 7)
-        .fill({ color: 0xfef08a });
-    } else if (evolvedWeaponId === 'storm_chain_railgun') {
-      rig.weaponGraphic
-        .roundRect(5, -4.5, 20, 9, 2)
-        .fill({ color: 0x0f172a })
-        .stroke({ color: COLORS.playerAmber, width: 1.5 })
-        .rect(14, -4.2, 22, 2.3)
-        .rect(14, 1.9, 22, 2.3)
-        .fill({ color: 0x1e3a8a })
-        .stroke({ color: barrelColor, width: 1.2 })
-        .rect(16, -1.2, 19, 2.4)
-        .fill({ color: 0xe0f2fe })
-        .rect(16, -6, 4, 1.8)
-        .rect(16, 4.2, 4, 1.8)
-        .fill({ color: COLORS.playerAmber });
-    } else if (evolvedWeaponId === 'bio_nova_projector') {
-      rig.weaponGraphic
-        .roundRect(6, -6.5, 16, 13, 4)
-        .fill({ color: 0x0f172a })
-        .stroke({ color: COLORS.playerAmber, width: 1.6 })
-        .rect(18, -6.5, 7, 2.5)
-        .rect(18, 4, 7, 2.5)
-        .fill({ color: barrelColor })
-        .circle(25, 0, 5.8)
-        .fill({ color: barrelColor, alpha: 0.92 })
-        .circle(25, 0, 3)
-        .fill({ color: 0xe0f2fe, alpha: 0.98 })
-        .rect(16, -5.5, 3, 11)
-        .fill({ color: COLORS.playerAmber });
-    } else if (weaponId === 'breacher_shotgun') {
-      rig.weaponGraphic
-        .roundRect(8, -5, 16, 10, 2)
-        .fill({ color: 0x1e293b })
-        .stroke({ color: barrelColor, width: 1.5 })
-        .rect(20, -3.5, 6, 7)
-        .fill({ color: barrelColor });
-    } else if (weaponId === 'rail_lance') {
-      rig.weaponGraphic
-        .roundRect(6, -3.5, 24, 7, 2)
-        .fill({ color: 0x0f172a })
-        .stroke({ color: barrelColor, width: 1.6 })
-        .rect(14, -1.5, 18, 3)
-        .fill({ color: barrelColor });
-    } else if (weaponId === 'cryo_plasma') {
-      rig.weaponGraphic
-        .roundRect(7, -5.5, 17, 11, 4)
-        .fill({ color: 0x0f172a })
-        .stroke({ color: barrelColor, width: 1.6 })
-        .circle(23, 0, 3.5)
-        .fill({ color: barrelColor });
-    } else {
-      rig.weaponGraphic
-        .roundRect(8, -3.5, 20, 7, 2)
-        .fill({ color: 0x1e293b })
-        .stroke({ color: barrelColor, width: 1.5 })
-        .rect(22, -2, 7, 4)
-        .fill({ color: barrelColor });
+  private resetDecals(): void {
+    for (const decal of this.decalPool) {
+      decal.active = false;
+      decal.ageSec = 0;
+      decal.sprite.visible = false;
     }
+    this.decalHead = 0;
+  }
+
+  private spawnExplosionFlash(
+    x: number,
+    y: number,
+    radius: number,
+    color: number,
+  ): void {
+    const flash = this.acquireExplosionFlash();
+    if (!flash) {
+      return;
+    }
+    const targetScale = Math.max(0.75, radius / 22);
+    flash.active = true;
+    flash.ageSec = 0;
+    flash.lifetimeSec = 0.2;
+    flash.startScale = targetScale * 0.38;
+    flash.endScale = targetScale * 1.15;
+    flash.sprite.visible = true;
+    flash.sprite.position.set(x, y);
+    flash.sprite.tint = color;
+    flash.sprite.alpha = 0.92;
+    flash.sprite.scale.set(flash.startScale);
+  }
+
+  private hideEdgeIndicators(): void {
+    for (const ind of this.edgeIndicatorPool) {
+      if (ind.container.visible) {
+        ind.container.visible = false;
+      }
+    }
+  }
+
+  private syncEdgeIndicators(state: RenderFrameState): void {
+    if (!this.app || this.edgeIndicatorPool.length === 0) {
+      return;
+    }
+
+    const viewW = this.app.screen.width;
+    const viewH = this.app.screen.height;
+    if (viewW < 120 || viewH < 120) {
+      this.hideEdgeIndicators();
+      return;
+    }
+
+    const scale = this.worldContainer.scale.x || 1;
+    const offsetX = this.worldContainer.x;
+    const offsetY = this.worldContainer.y;
+    const cx = viewW * 0.5;
+    const cy = viewH * 0.5;
+    const minX = EDGE_INSET_PX;
+    const maxX = Math.max(EDGE_INSET_PX, viewW - EDGE_INSET_PX);
+    const minY = EDGE_INSET_PX;
+    const maxY = Math.max(EDGE_INSET_PX, viewH - EDGE_INSET_PX);
+    const mmLeft = viewW - MINIMAP_EXCLUSION_W - 26;
+    const mmBottom = MINIMAP_EXCLUSION_H + 26;
+
+    let idx = 0;
+
+    const placeIndicator = (
+      wx: number,
+      wy: number,
+      textLabel: string,
+      color: number,
+      pulseSpeed: number,
+    ): void => {
+      if (idx >= this.edgeIndicatorPool.length) {
+        return;
+      }
+      const sx = offsetX + wx * scale;
+      const sy = offsetY + wy * scale;
+
+      if (
+        sx >= -EDGE_VIEW_MARGIN_PX &&
+        sx <= viewW + EDGE_VIEW_MARGIN_PX &&
+        sy >= -EDGE_VIEW_MARGIN_PX &&
+        sy <= viewH + EDGE_VIEW_MARGIN_PX
+      ) {
+        return;
+      }
+
+      const dx = sx - cx;
+      const dy = sy - cy;
+      if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) {
+        return;
+      }
+
+      let tMin = Number.POSITIVE_INFINITY;
+      if (dx > 0.001) {
+        tMin = Math.min(tMin, (maxX - cx) / dx);
+      } else if (dx < -0.001) {
+        tMin = Math.min(tMin, (minX - cx) / dx);
+      }
+      if (dy > 0.001) {
+        tMin = Math.min(tMin, (maxY - cy) / dy);
+      } else if (dy < -0.001) {
+        tMin = Math.min(tMin, (minY - cy) / dy);
+      }
+      if (!Number.isFinite(tMin) || tMin <= 0) {
+        return;
+      }
+
+      let ix = clamp(cx + dx * tMin, minX, maxX);
+      let iy = clamp(cy + dy * tMin, minY, maxY);
+
+      if (ix > mmLeft && iy < mmBottom) {
+        const pushLeftDist = ix - mmLeft;
+        const pushDownDist = mmBottom - iy;
+        if (pushLeftDist <= pushDownDist && mmLeft >= minX) {
+          ix = mmLeft;
+        } else {
+          iy = Math.min(maxY, mmBottom);
+        }
+      }
+
+      const ind = this.edgeIndicatorPool[idx];
+      if (!ind) {
+        return;
+      }
+      idx++;
+
+      const angle = Math.atan2(sy - iy, sx - ix);
+      const pulse = 0.5 + 0.5 * Math.sin(this.animTimeSec * pulseSpeed + idx);
+
+      if (ind.lastColor !== color) {
+        ind.chevron.clear();
+        ind.chevron
+          .poly([12, 0, -6, -9, -2, 0, -6, 9], true)
+          .fill({ color, alpha: 0.95 })
+          .stroke({ color: 0xffffff, width: 1.4, alpha: 0.92 })
+          .poly([1, 0, -10, -6, -7, 0, -10, 6], true)
+          .fill({ color, alpha: 0.55 });
+        ind.lastColor = color;
+      }
+
+      if (ind.lastLabel !== textLabel) {
+        ind.label.text = textLabel;
+        ind.lastLabel = textLabel;
+      }
+
+      ind.container.visible = true;
+      ind.container.position.set(ix, iy);
+      ind.container.alpha = 0.72 + 0.28 * pulse;
+      ind.container.scale.set(0.95 + 0.1 * pulse);
+      ind.chevron.rotation = angle;
+      ind.label.tint = color;
+      ind.label.position.set(
+        clamp(-Math.cos(angle) * 21, -24, 24),
+        clamp(-Math.sin(angle) * 21, -20, 20),
+      );
+    };
+
+    // Priority 1: Downed teammates in Co-op
+    for (const p of state.players) {
+      if (!p.isLocal && !p.isEnemy && p.lifeState === 'downed') {
+        placeIndicator(p.x, p.y, 'REVIVE', 0xfb7185, 8.5);
+      }
+    }
+
+    // Priority 2: Active Bosses
+    for (const z of state.zombies) {
+      if (z.isBoss) {
+        const bossColor =
+          z.bossPhase === 2
+            ? COLORS.enemyPvpCrimson
+            : z.archetype === 'plague_archon'
+              ? COLORS.zombieNecroViolet
+              : COLORS.telegraphRed;
+        placeIndicator(z.x, z.y, 'BOSS', bossColor, 6.2);
+      }
+    }
+
+    // Priority 3: Active Supply Drops
+    for (const drop of state.supplyDrops ?? []) {
+      if (drop.state === 'incoming' || drop.state === 'landed') {
+        const dropColor =
+          drop.state === 'landed' && drop.capturingPlayerId
+            ? COLORS.playerCyan
+            : COLORS.playerAmber;
+        placeIndicator(drop.x, drop.y, 'DROP', dropColor, 5.2);
+      }
+    }
+
+    for (let i = idx; i < this.edgeIndicatorPool.length; i++) {
+      const ind = this.edgeIndicatorPool[i];
+      if (ind && ind.container.visible) {
+        ind.container.visible = false;
+      }
+    }
+  }
+
+  private acquireExplosionFlash(): PooledExplosionFlash | null {
+    let oldest = this.explosionFlashPool[0] ?? null;
+    for (const item of this.explosionFlashPool) {
+      if (!item.active) {
+        return item;
+      }
+      if (oldest && item.ageSec > oldest.ageSec) {
+        oldest = item;
+      }
+    }
+    return oldest;
+  }
+
+  private acquireShellCasing(): PooledShellCasing | null {
+    let oldest = this.shellCasingPool[0] ?? null;
+    for (const item of this.shellCasingPool) {
+      if (!item.active) {
+        return item;
+      }
+      if (oldest && item.ageSec > oldest.ageSec) {
+        oldest = item;
+      }
+    }
+    return oldest;
+  }
+
+  private acquireFloatingText(): PooledFloatingText | null {
+    let oldest = this.floatingTextPool[0] ?? null;
+    for (const item of this.floatingTextPool) {
+      if (!item.active) {
+        return item;
+      }
+      if (oldest && item.ageSec > oldest.ageSec) {
+        oldest = item;
+      }
+    }
+    return oldest;
   }
 
   private acquireAfterimage(): PooledAfterimage | null {

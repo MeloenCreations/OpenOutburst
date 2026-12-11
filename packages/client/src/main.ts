@@ -6,12 +6,15 @@ import {
   type MatchStartMessage,
   type RoomStateMessage,
 } from '@openoutburst/shared';
+import { AudioEngine } from './audio/AudioEngine';
 import { ArenaRenderer } from './game/ArenaRenderer';
 import { GameClient } from './game/GameClient';
 import { NetworkClient } from './net/NetworkClient';
 import { HudUI } from './ui/HudUI';
 import { LeaderboardModal } from './ui/LeaderboardModal';
 import { LobbyUI } from './ui/LobbyUI';
+import { ScoreboardOverlay } from './ui/ScoreboardOverlay';
+import { SettingsOverlay } from './ui/SettingsOverlay';
 
 const PREVIEW_SEED = 1337;
 
@@ -49,9 +52,15 @@ async function bootstrap(): Promise<void> {
   let lobbyUI!: LobbyUI;
   let hudUI!: HudUI;
   let gameClient!: GameClient;
+  const audio = new AudioEngine();
+  audio.attachUnlockListeners();
   const leaderboardModal = new LeaderboardModal();
+  const scoreboardOverlay = new ScoreboardOverlay();
+  let settingsOverlay!: SettingsOverlay;
 
   const leaveSession = (): void => {
+    settingsOverlay.close();
+    scoreboardOverlay.hide();
     gameClient.stopMatch();
     currentRoomCode = '';
     localPlayerId = '';
@@ -61,6 +70,12 @@ async function bootstrap(): Promise<void> {
     network.connect();
     lobbyUI.showLanding();
   };
+
+  settingsOverlay = new SettingsOverlay(audio, {
+    onLeaveMatch: () => {
+      leaveSession();
+    },
+  });
 
   lobbyUI = new LobbyUI({
     onCreateRoom: (payload) => {
@@ -116,6 +131,7 @@ async function bootstrap(): Promise<void> {
   });
 
   const handlePickUpgrade = (optionIndex: 0 | 1 | 2): void => {
+    audio.playUpgradePick();
     hudUI.hideUpgradeOffer();
     gameClient.setUpgradeOfferActive(false);
     network.send({ type: 'pick_upgrade', optionIndex });
@@ -132,6 +148,18 @@ async function bootstrap(): Promise<void> {
     onOpenLeaderboards: (tab) => {
       leaderboardModal.open(tab);
     },
+    onToggleMute: () => {
+      audio.unlock();
+      audio.toggleMuted();
+    },
+    onOpenSettings: () => {
+      audio.unlock();
+      settingsOverlay.toggle(gameClient.isInMatch());
+    },
+  });
+  hudUI.setAudioState(audio.isMuted(), audio.getVolume());
+  audio.onChange(({ muted, volume }) => {
+    hudUI.setAudioState(muted, volume);
   });
 
   network = new NetworkClient({
@@ -189,6 +217,31 @@ async function bootstrap(): Promise<void> {
 
   gameClient = new GameClient(renderer, network, hudUI, {
     onPickUpgrade: handlePickUpgrade,
+    audio,
+    scoreboard: scoreboardOverlay,
+  });
+
+  window.addEventListener('keydown', (event: KeyboardEvent) => {
+    if (event.code !== 'Escape' || event.repeat) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT')
+    ) {
+      return;
+    }
+    if (leaderboardModal.isOpen) {
+      leaderboardModal.close();
+      return;
+    }
+    if (gameClient.isInMatch() || settingsOverlay.isOpen()) {
+      event.preventDefault();
+      settingsOverlay.toggle(gameClient.isInMatch());
+    }
   });
 
   const searchParams = new URLSearchParams(window.location.search);
