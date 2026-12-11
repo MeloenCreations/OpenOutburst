@@ -1,0 +1,19 @@
+{
+  "name": "@openoutburst/client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@openoutburst/shared": "*",
+    "pixi.js": "^8.9.1"
+  },
+  "devDependencies": {
+    "vite": "^6.2.6"
+  }
+}

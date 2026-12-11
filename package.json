@@ -1,0 +1,22 @@
+{
+  "name": "openoutburst",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenOutburst — top-down multiplayer roguelike bullet-hell zombie shooter",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run build -w @openoutburst/shared && concurrently -n shared,server,client -c cyan,green,magenta \"npm run dev -w @openoutburst/shared\" \"npm run dev -w @openoutburst/server\" \"npm run dev -w @openoutburst/client\"",
+    "build": "npm run build -w @openoutburst/shared && npm run build -w @openoutburst/server && npm run build -w @openoutburst/client",
+    "typecheck": "npm run typecheck -w @openoutburst/shared && npm run typecheck -w @openoutburst/server && npm run typecheck -w @openoutburst/client",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "echo \"Playwright E2E tests will be added in Phase 5 (Milestone 5.2)\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

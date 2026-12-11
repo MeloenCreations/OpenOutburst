@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenOutburst — Arena Preview</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="canvas-host"></div>
+
+    <aside class="hud-panel" aria-label="Arena Preview Controls">
+      <header class="hud-header">
+        <div class="hud-badge">M1.1</div>
+        <h1 class="hud-title">OPENOUTBURST // M1.1 ARENA PREVIEW</h1>
+      </header>
+
+      <form id="seed-form" class="seed-row">
+        <label class="seed-label" for="seed-input">SEED</label>
+        <input
+          id="seed-input"
+          class="seed-input"
+          type="number"
+          step="1"
+          value="1337"
+          aria-label="Map seed"
+        />
+        <button type="submit" class="btn btn-secondary">Apply</button>
+        <button id="new-seed-btn" type="button" class="btn btn-primary">New Seed</button>
+      </form>
+
+      <div class="controls-row">
+        <button id="toggle-spawns-btn" type="button" class="btn btn-toggle active">
+          Spawns: ON
+        </button>
+        <button id="reset-view-btn" type="button" class="btn btn-secondary">Fit Arena</button>
+        <span id="zoom-readout" class="zoom-readout">100%</span>
+      </div>
+
+      <div class="stats-grid" id="map-stats">
+        <div class="stat-chip">
+          <span class="stat-key">ARENA</span>
+          <span class="stat-val" id="stat-arena">3000×3000</span>
+        </div>
+        <div class="stat-chip">
+          <span class="stat-key">OBSTACLES</span>
+          <span class="stat-val" id="stat-obstacles">0</span>
+        </div>
+        <div class="stat-chip">
+          <span class="stat-key">HAZARDS</span>
+          <span class="stat-val" id="stat-hazards">0</span>
+        </div>
+        <div class="stat-chip">
+          <span class="stat-key">BR SPAWNS</span>
+          <span class="stat-val" id="stat-spawns">12</span>
+        </div>
+      </div>
+
+      <div class="section-label">STARTER WEAPONS</div>
+      <div id="weapon-pills" class="weapon-pills"></div>
+
+      <div class="hint-line">
+        Drag or <kbd>WASD</kbd> to pan · Scroll to zoom · <kbd>R</kbd> fit arena
+      </div>
+    </aside>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
