@@ -40,6 +40,8 @@ export const COOP_RESPAWN_HP_RATIO = 0.75;
 export const COOP_COMBO_DECAY_SEC = 4.0;
 
 export const BR_PVP_GRACE_SEC = 20;
+export const BR_MEDKIT_HEAL_RATIO = 0.45;
+export const PICKUP_COLLECT_RADIUS = 44;
 export const SUPPLY_DROP_TELEGRAPH_SEC = 8;
 export const SUPPLY_DROP_CAPTURE_SEC = 3;
 export const SUPPLY_DROP_CAPTURE_RADIUS = 85;

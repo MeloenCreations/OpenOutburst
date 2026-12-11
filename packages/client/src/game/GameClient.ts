@@ -22,6 +22,7 @@ import {
   type SnapshotMessage,
   type SnapshotPlayer,
   type SnapshotZombie,
+  type StormState,
   type Vec2,
   type WaveState,
 } from '@openoutburst/shared';
@@ -99,6 +100,7 @@ export class GameClient {
   private latestLocalSnapshot: SnapshotPlayer | null = null;
   private lastLocalEvolvedWeaponId: EvolvedWeaponId | null = null;
   private latestWave: WaveState | null = null;
+  private latestStorm: StormState | undefined = undefined;
   private minimapTimerSec = 0;
 
   private predictedState: PlayerMoveState = this.createEmptyMoveState();
@@ -148,6 +150,7 @@ export class GameClient {
     this.latestLocalSnapshot = null;
     this.lastLocalEvolvedWeaponId = null;
     this.latestWave = null;
+    this.latestStorm = undefined;
     this.minimapTimerSec = 0.05;
     this.predictedState = this.createEmptyMoveState();
     this.prevPredictedPos = { x: msg.worldSize * 0.5, y: msg.worldSize * 0.5 };
@@ -205,6 +208,7 @@ export class GameClient {
     this.latestLocalSnapshot = null;
     this.lastLocalEvolvedWeaponId = null;
     this.latestWave = null;
+    this.latestStorm = undefined;
     this.minimapTimerSec = 0;
     this.pendingInputs = [];
     this.snapshotBuffer = [];
@@ -239,12 +243,16 @@ export class GameClient {
     }
 
     this.latestWave = snapshot.wave ?? null;
+    this.latestStorm = snapshot.storm;
 
     let authPlayer: SnapshotPlayer | null = null;
+    let aliveCount = 0;
     for (const p of snapshot.players) {
+      if (p.lifeState !== 'spectating') {
+        aliveCount++;
+      }
       if (p.id === this.localPlayerId) {
         authPlayer = p;
-        break;
       }
     }
 
@@ -256,6 +264,15 @@ export class GameClient {
       }
       this.lastLocalEvolvedWeaponId = nextEvolved;
 
+      let inStorm = false;
+      if (snapshot.storm && authPlayer.lifeState === 'alive') {
+        const dist = Math.hypot(
+          authPlayer.x - snapshot.storm.currentX,
+          authPlayer.y - snapshot.storm.currentY,
+        );
+        inStorm = dist > snapshot.storm.currentRadius;
+      }
+
       this.latestLocalSnapshot = authPlayer;
       this.hud.update(authPlayer, {
         playerCount: snapshot.players.length,
@@ -263,6 +280,10 @@ export class GameClient {
         graceRemainingSec: snapshot.graceRemainingSec,
         wave: snapshot.wave,
         score: snapshot.score,
+        storm: snapshot.storm,
+        aliveCount,
+        totalPlayers: snapshot.players.length,
+        inStorm,
       });
       this.reconcileLocalPlayer(authPlayer, snapshot.lastSeq);
     }
@@ -270,6 +291,18 @@ export class GameClient {
     for (const ev of snapshot.events) {
       if (ev.kind === 'hit') {
         this.renderer.spawnHitSpark(ev.x, ev.y, getHitSparkColor(ev.style));
+      } else if (ev.kind === 'kill' && ev.isPlayerKill) {
+        const killerName =
+          ev.killerName ??
+          snapshot.players.find((p) => p.id === ev.killerId)?.nickname ??
+          (ev.killerId.toLowerCase().includes('storm') ? 'TOXIC STORM' : 'RIVAL');
+        const victimName =
+          ev.victimName ??
+          snapshot.players.find((p) => p.id === String(ev.victimId))?.nickname ??
+          'SURVIVOR';
+        const isLocalInvolved =
+          ev.killerId === this.localPlayerId || String(ev.victimId) === this.localPlayerId;
+        this.hud.pushKillfeed(killerName, victimName, isLocalInvolved);
       } else if (ev.kind === 'explosion') {
         this.renderer.spawnExplosion(ev.x, ev.y, ev.radius, ev.color);
       } else if (ev.kind === 'bossTelegraph') {
@@ -410,6 +443,7 @@ export class GameClient {
           zombies: [],
           bullets: [],
           xpOrbs: [],
+          pickups: [],
           tempHazards: [],
           supplyDrops: [],
           mouseWorld: null,
@@ -477,13 +511,15 @@ export class GameClient {
     const renderBullets = this.buildRenderBullets();
     const latestEntry = this.snapshotBuffer[this.snapshotBuffer.length - 1];
     const xpOrbs = latestEntry?.snapshot.xpOrbs ?? [];
+    const pickups = latestEntry?.snapshot.pickups ?? [];
     const tempHazards = latestEntry?.snapshot.tempHazards ?? [];
     const supplyDrops = latestEntry?.snapshot.supplyDrops ?? [];
+    const storm = latestEntry?.snapshot.storm ?? this.latestStorm;
 
     this.minimapTimerSec += safeDt;
     if (this.minimapTimerSec >= 0.05) {
       this.minimapTimerSec = 0;
-      this.hud.updateMinimap(renderPlayers, renderZombies, this.localPlayerId, supplyDrops);
+      this.hud.updateMinimap(renderPlayers, renderZombies, this.localPlayerId, supplyDrops, storm);
     }
 
     let cameraTarget: Vec2 | null = null;
@@ -506,8 +542,10 @@ export class GameClient {
         zombies: renderZombies,
         bullets: renderBullets,
         xpOrbs,
+        pickups,
         tempHazards,
         supplyDrops,
+        storm,
         cameraTarget,
         mouseWorld: this.lastWorldMouse,
         showReticle:

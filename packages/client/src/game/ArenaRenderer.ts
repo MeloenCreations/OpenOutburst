@@ -25,8 +25,10 @@ import {
   type ProjectileFaction,
   type RectObstacle,
   type SimEvent,
+  type SnapshotPickup,
   type SnapshotSupplyDrop,
   type SnapshotXpOrb,
+  type StormState,
   type SubWeaponId,
   type Vec2,
   type WeaponId,
@@ -90,8 +92,10 @@ export interface RenderFrameState {
   zombies: readonly RenderZombieState[];
   bullets: readonly RenderBulletState[];
   xpOrbs?: readonly SnapshotXpOrb[];
+  pickups?: readonly SnapshotPickup[];
   tempHazards?: readonly MapHazard[];
   supplyDrops?: readonly SnapshotSupplyDrop[];
+  storm?: StormState;
   cameraTarget?: Vec2 | null;
   mouseWorld: Vec2 | null;
   showReticle: boolean;
@@ -119,6 +123,7 @@ interface PooledPlayerRig {
   lastEvolvedWeaponId: EvolvedWeaponId | null;
   lastBodyColor: number;
   lastIsLocal: boolean;
+  lastIsEnemy: boolean;
   lastNickname: string;
   lastReviveProgress: number;
 }
@@ -128,6 +133,13 @@ interface PooledXpOrb {
   halo: Graphics;
   gem: Graphics;
   core: Graphics;
+}
+
+interface PooledPickup {
+  container: Container;
+  halo: Graphics;
+  medkitGraphic: Graphics;
+  orbGraphic: Graphics;
 }
 
 interface PooledZombieRig {
@@ -276,10 +288,12 @@ export class ArenaRenderer {
   private readonly telegraphLayer = new Container();
   private readonly supplyDropLayer = new Container();
   private readonly xpLayer = new Container();
+  private readonly pickupLayer = new Container();
   private readonly afterimageLayer = new Container();
   private readonly entityLayer = new Container();
   private readonly bulletLayer = new Container();
   private readonly fxLayer = new Container();
+  private readonly stormLayer = new Container();
   private readonly uiWorldLayer = new Container();
 
   private worldSize = WORLD_SIZE;
@@ -299,6 +313,7 @@ export class ArenaRenderer {
 
   private readonly bulletPool: PooledBullet[] = [];
   private readonly xpOrbPool: PooledXpOrb[] = [];
+  private readonly pickupPool: PooledPickup[] = [];
   private readonly tempHazardPool: PooledTempHazard[] = [];
   private readonly supplyDropPool: PooledSupplyDrop[] = [];
   private readonly telegraphPool: Graphics[] = [];
@@ -309,6 +324,11 @@ export class ArenaRenderer {
   private readonly sparkPool: PooledSpark[] = [];
   private readonly shockwavePool: PooledShockwave[] = [];
   private readonly chainLightningPool: PooledChainLightning[] = [];
+
+  private readonly stormFogGraphic = new Graphics();
+  private readonly stormRingGraphic = new Graphics();
+  private readonly stormNextRingGraphic = new Graphics();
+  private lastStormKey = '';
 
   private readonly reticle = new Graphics();
   private tickCallback: ((dt: number) => void) | null = null;
@@ -332,6 +352,13 @@ export class ArenaRenderer {
     this.app = app;
     host.replaceChildren(app.canvas);
 
+    this.stormLayer.addChild(
+      this.stormFogGraphic,
+      this.stormRingGraphic,
+      this.stormNextRingGraphic,
+    );
+    this.stormLayer.visible = false;
+
     this.worldContainer.addChild(
       this.floorLayer,
       this.hazardLayer,
@@ -341,10 +368,12 @@ export class ArenaRenderer {
       this.telegraphLayer,
       this.supplyDropLayer,
       this.xpLayer,
+      this.pickupLayer,
       this.afterimageLayer,
       this.entityLayer,
       this.bulletLayer,
       this.fxLayer,
+      this.stormLayer,
       this.uiWorldLayer,
     );
     app.stage.addChild(this.worldContainer);
@@ -411,6 +440,13 @@ export class ArenaRenderer {
     for (const orb of this.xpOrbPool) {
       orb.container.visible = false;
     }
+
+    for (const pickup of this.pickupPool) {
+      pickup.container.visible = false;
+    }
+
+    this.stormLayer.visible = false;
+    this.lastStormKey = '';
 
     for (const hazard of this.tempHazardPool) {
       hazard.container.visible = false;
@@ -484,6 +520,7 @@ export class ArenaRenderer {
     this.animTimeSec += safeDt;
 
     if (!state.activeMatch) {
+      this.stormLayer.visible = false;
       this.updatePreviewCamera(safeDt);
       this.reticle.visible = false;
       this.stepFx(safeDt);
@@ -515,10 +552,12 @@ export class ArenaRenderer {
     this.stepAndDrawTelegraphs(safeDt);
     this.syncSupplyDrops(state.supplyDrops ?? [], safeDt);
     this.syncXpOrbs(state.xpOrbs ?? []);
+    this.syncPickups(state.pickups ?? []);
     this.syncZombies(state.zombies);
     this.syncPlayers(state.players, safeDt);
     this.syncBullets(state.bullets);
     this.stepFx(safeDt);
+    this.syncStorm(state.storm);
 
     if (state.showReticle && state.mouseWorld) {
       this.reticle.visible = true;
@@ -1177,6 +1216,122 @@ export class ArenaRenderer {
     }
   }
 
+  public syncPickups(pickups: readonly SnapshotPickup[]): void {
+    let idx = 0;
+    for (const pickup of pickups) {
+      let pooled = this.pickupPool[idx];
+      if (!pooled) {
+        pooled = this.createPooledPickup();
+        this.pickupPool.push(pooled);
+      }
+      idx++;
+
+      const phase = this.animTimeSec * 4.2 + pickup.id * 0.85;
+      const bobY = Math.sin(phase) * 2.6;
+      pooled.container.visible = true;
+      pooled.container.position.set(pickup.x, pickup.y + bobY);
+
+      if (pickup.kind === 'medkit') {
+        const pulse = 1 + 0.08 * Math.sin(phase * 1.4);
+        pooled.container.scale.set(pulse);
+        pooled.medkitGraphic.visible = true;
+        pooled.orbGraphic.visible = false;
+        pooled.halo.tint = 0x22c55e;
+        pooled.halo.alpha = 0.36 + 0.22 * Math.sin(phase * 1.4);
+        pooled.halo.scale.set(1.0 + 0.14 * Math.sin(phase * 1.4));
+      } else {
+        const pulse = 1 + 0.1 * Math.sin(phase * 1.5);
+        const shimmer = 0.5 + 0.5 * Math.sin(this.animTimeSec * 6.0 + pickup.id);
+        pooled.container.scale.set(pulse);
+        pooled.medkitGraphic.visible = false;
+        pooled.orbGraphic.visible = true;
+        pooled.orbGraphic.rotation = this.animTimeSec * 2.4 + pickup.id * 0.6;
+        pooled.halo.tint = shimmer > 0.5 ? 0xfbbf24 : 0xc084fc;
+        pooled.halo.alpha = 0.44 + 0.26 * shimmer;
+        pooled.halo.scale.set(1.12 + 0.18 * shimmer);
+      }
+    }
+
+    for (let i = idx; i < this.pickupPool.length; i++) {
+      const pooled = this.pickupPool[i];
+      if (pooled && pooled.container.visible) {
+        pooled.container.visible = false;
+      }
+    }
+  }
+
+  private syncStorm(storm?: StormState): void {
+    if (!storm) {
+      this.stormLayer.visible = false;
+      return;
+    }
+
+    this.stormLayer.visible = true;
+    const cx = storm.currentX;
+    const cy = storm.currentY;
+    const r = Math.max(0, storm.currentRadius);
+    const nx = storm.nextX;
+    const ny = storm.nextY;
+    const nr = Math.max(0, storm.nextRadius);
+
+    const key = `${cx.toFixed(1)},${cy.toFixed(1)},${r.toFixed(1)},${nx.toFixed(1)},${ny.toFixed(1)},${nr.toFixed(1)},${this.worldSize}`;
+    if (key !== this.lastStormKey) {
+      this.lastStormKey = key;
+
+      const offsetDist = Math.max(
+        Math.abs(cx - this.worldSize * 0.5),
+        Math.abs(cy - this.worldSize * 0.5),
+      );
+      const margin = Math.max(
+        600,
+        Math.ceil(r + offsetDist - this.worldSize * 0.5 + 300),
+      );
+
+      this.stormFogGraphic.clear();
+      if (r <= 1) {
+        this.stormFogGraphic
+          .rect(-margin, -margin, this.worldSize + margin * 2, this.worldSize + margin * 2)
+          .fill({ color: 0x0b2e16, alpha: 0.42 });
+      } else {
+        this.stormFogGraphic
+          .rect(-margin, -margin, this.worldSize + margin * 2, this.worldSize + margin * 2)
+          .circle(cx, cy, r)
+          .cut()
+          .fill({ color: 0x0b2e16, alpha: 0.42 });
+      }
+
+      this.stormRingGraphic.clear();
+      if (r > 1) {
+        this.stormRingGraphic
+          .circle(cx, cy, r)
+          .stroke({ color: COLORS.stormRing, width: 14, alpha: 0.24 })
+          .circle(cx, cy, r)
+          .stroke({ color: COLORS.stormRing, width: 6, alpha: 0.58 })
+          .circle(cx, cy, r)
+          .stroke({ color: 0x4ade80, width: 2.5, alpha: 0.96 });
+      }
+
+      this.stormNextRingGraphic.clear();
+      if (nr > 0) {
+        const segments = 48;
+        const step = (Math.PI * 2) / segments;
+        const dashArc = step * 0.54;
+        for (let i = 0; i < segments; i++) {
+          const startA = i * step;
+          const endA = startA + dashArc;
+          this.stormNextRingGraphic
+            .moveTo(nx + Math.cos(startA) * nr, ny + Math.sin(startA) * nr)
+            .arc(nx, ny, nr, startA, endA);
+        }
+        this.stormNextRingGraphic.stroke({ color: 0xf8fafc, width: 2, alpha: 0.78 });
+      }
+    }
+
+    this.stormRingGraphic.alpha = storm.shrinking
+      ? 0.78 + 0.22 * Math.sin(this.animTimeSec * 6.5)
+      : 0.88 + 0.12 * Math.sin(this.animTimeSec * 3.0);
+  }
+
   private stepAndDrawTelegraphs(dt: number): void {
     for (let i = this.activeTelegraphs.length - 1; i >= 0; i--) {
       const t = this.activeTelegraphs[i];
@@ -1507,14 +1662,16 @@ export class ArenaRenderer {
       rig.hullGroup.rotation = player.aimAngle;
 
       const weaponColor = STARTER_WEAPONS[player.weaponId].base.color;
-      const bodyColor = player.isEnemy ? COLORS.enemyPvpCrimson : weaponColor;
+      const isEnemy = player.isEnemy === true;
+      const bodyColor = isEnemy ? COLORS.enemyPvpCrimson : weaponColor;
       const evolvedId = player.evolvedWeaponId ?? null;
 
       if (
         rig.lastWeaponId !== player.weaponId ||
         rig.lastEvolvedWeaponId !== evolvedId ||
         rig.lastBodyColor !== bodyColor ||
-        rig.lastIsLocal !== player.isLocal
+        rig.lastIsLocal !== player.isLocal ||
+        rig.lastIsEnemy !== isEnemy
       ) {
         this.redrawPlayerRigGeometry(
           rig,
@@ -1522,17 +1679,20 @@ export class ArenaRenderer {
           evolvedId,
           bodyColor,
           player.isLocal,
+          isEnemy,
         );
         rig.lastWeaponId = player.weaponId;
         rig.lastEvolvedWeaponId = evolvedId;
         rig.lastBodyColor = bodyColor;
         rig.lastIsLocal = player.isLocal;
+        rig.lastIsEnemy = isEnemy;
       }
 
       if (rig.lastNickname !== player.nickname) {
         rig.nameText.text = player.nickname;
         rig.lastNickname = player.nickname;
       }
+      rig.nameText.tint = isEnemy ? 0xfda4af : 0xffffff;
 
       const isDowned = player.lifeState === 'downed';
       const isAlive = player.lifeState === 'alive';
@@ -1815,6 +1975,10 @@ export class ArenaRenderer {
       this.xpOrbPool.push(this.createPooledXpOrb());
     }
 
+    for (let i = 0; i < 24; i++) {
+      this.pickupPool.push(this.createPooledPickup());
+    }
+
     for (let i = 0; i < 16; i++) {
       this.tempHazardPool.push(this.createPooledTempHazard());
     }
@@ -1936,6 +2100,53 @@ export class ArenaRenderer {
     this.xpLayer.addChild(container);
 
     return { container, halo, gem, core };
+  }
+
+  private createPooledPickup(): PooledPickup {
+    const container = new Container();
+    container.visible = false;
+
+    const halo = new Graphics();
+    halo.circle(0, 0, 21).fill({ color: 0xffffff, alpha: 0.48 });
+    halo.blendMode = 'add';
+
+    const medkitGraphic = new Graphics();
+    medkitGraphic
+      .roundRect(-12, -9, 26, 22, 4)
+      .fill({ color: 0x04060a, alpha: 0.55 })
+      .roundRect(-13, -11, 26, 22, 4)
+      .fill({ color: 0x0b2419 })
+      .stroke({ color: 0x4ade80, width: 2.2, alpha: 0.96 })
+      .roundRect(-10, -8, 20, 16, 2.5)
+      .stroke({ color: 0x22c55e, width: 1, alpha: 0.45 })
+      .rect(-6, -2.2, 12, 4.4)
+      .rect(-2.2, -6, 4.4, 12)
+      .fill({ color: 0xffffff, alpha: 0.98 });
+    medkitGraphic.visible = false;
+
+    const orbPts: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const a = (Math.PI * 2 * i) / 8;
+      const rad = i % 2 === 0 ? 12.5 : 8.8;
+      orbPts.push(Math.cos(a) * rad, Math.sin(a) * rad);
+    }
+
+    const orbGraphic = new Graphics();
+    orbGraphic
+      .poly(orbPts, true)
+      .fill({ color: 0x7c3aed, alpha: 0.96 })
+      .stroke({ color: 0xfbbf24, width: 2.2, alpha: 0.98 })
+      .poly([0, -7.2, 7.2, 0, 0, 7.2, -7.2, 0], true)
+      .fill({ color: 0xfbbf24, alpha: 0.95 })
+      .stroke({ color: 0xfef08a, width: 1.2, alpha: 0.95 })
+      .circle(0, 0, 3)
+      .fill({ color: 0xffffff, alpha: 0.98 });
+    orbGraphic.visible = false;
+
+    container.addChild(halo, medkitGraphic, orbGraphic);
+    this.pickupLayer.addChild(container);
+
+    return { container, halo, medkitGraphic, orbGraphic };
   }
 
   private createPooledTempHazard(): PooledTempHazard {
@@ -2733,6 +2944,7 @@ export class ArenaRenderer {
       lastEvolvedWeaponId: null,
       lastBodyColor: -1,
       lastIsLocal: false,
+      lastIsEnemy: false,
       lastNickname: '',
       lastReviveProgress: -1,
     };
@@ -2828,18 +3040,36 @@ export class ArenaRenderer {
     evolvedWeaponId: EvolvedWeaponId | null,
     bodyColor: number,
     isLocal: boolean,
+    isEnemy: boolean,
   ): void {
     const visorR = PLAYER_VISUAL_RADIUS - 5;
     rig.bodyGraphic.clear();
     rig.bodyGraphic
       .circle(2, 3, PLAYER_VISUAL_RADIUS)
-      .fill({ color: 0x04060a, alpha: 0.45 })
-      .circle(0, 0, PLAYER_VISUAL_RADIUS)
-      .fill({ color: 0x162032 })
-      .stroke({ color: bodyColor, width: isLocal ? 2.8 : 2.2, alpha: 0.95 })
-      .moveTo(Math.cos(-0.65) * visorR, Math.sin(-0.65) * visorR)
-      .arc(0, 0, visorR, -0.65, 0.65)
-      .stroke({ color: 0xe2e8f0, width: 3, alpha: 0.9 });
+      .fill({ color: 0x04060a, alpha: 0.45 });
+
+    if (isEnemy) {
+      rig.bodyGraphic
+        .circle(0, 0, PLAYER_VISUAL_RADIUS + 3.8)
+        .stroke({ color: COLORS.enemyPvpCrimson, width: 1.6, alpha: 0.78 })
+        .circle(0, 0, PLAYER_VISUAL_RADIUS)
+        .fill({ color: 0x25101a })
+        .stroke({ color: COLORS.enemyPvpCrimson, width: 2.6, alpha: 0.98 })
+        .moveTo(Math.cos(-0.68) * visorR, Math.sin(-0.68) * visorR)
+        .arc(0, 0, visorR, -0.68, 0.68)
+        .stroke({ color: COLORS.enemyPvpCrimson, width: 3.6, alpha: 0.95 })
+        .moveTo(Math.cos(-0.55) * visorR, Math.sin(-0.55) * visorR)
+        .arc(0, 0, visorR, -0.55, 0.55)
+        .stroke({ color: 0xfda4af, width: 1.5, alpha: 0.95 });
+    } else {
+      rig.bodyGraphic
+        .circle(0, 0, PLAYER_VISUAL_RADIUS)
+        .fill({ color: 0x162032 })
+        .stroke({ color: bodyColor, width: isLocal ? 2.8 : 2.2, alpha: 0.95 })
+        .moveTo(Math.cos(-0.65) * visorR, Math.sin(-0.65) * visorR)
+        .arc(0, 0, visorR, -0.65, 0.65)
+        .stroke({ color: 0xe2e8f0, width: 3, alpha: 0.9 });
+    }
 
     if (evolvedWeaponId !== null) {
       const crestR = PLAYER_VISUAL_RADIUS + 3.2;

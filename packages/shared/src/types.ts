@@ -113,3 +113,25 @@ export interface GeneratedMap {
   readonly coopSpawnCenter: Vec2;
   readonly brSpawns: readonly Vec2[];
 }
+
+export interface CoopLeaderboardEntry {
+  readonly id: number;
+  readonly teamNames: string[];
+  readonly playerCount: number;
+  readonly difficulty: Difficulty;
+  readonly score: number;
+  readonly waveReached: number;
+  readonly durationSec: number;
+  readonly buildsJson: string;
+  readonly createdAt: string;
+}
+
+export interface BrLeaderboardEntry {
+  readonly nickname: string;
+  readonly wins: number;
+  readonly matchesPlayed: number;
+  readonly playerKills: number;
+  readonly zombieKills: number;
+  readonly bestPlacement: number;
+  readonly updatedAt: string;
+}

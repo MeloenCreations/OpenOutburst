@@ -41,6 +41,7 @@ async function bootstrap(): Promise<void> {
   });
 
   let currentRoomCode = '';
+  let localPlayerId = '';
   let isHost = false;
 
   let network!: NetworkClient;
@@ -51,6 +52,7 @@ async function bootstrap(): Promise<void> {
   const leaveSession = (): void => {
     gameClient.stopMatch();
     currentRoomCode = '';
+    localPlayerId = '';
     isHost = false;
     setRoomQueryParam(null);
     network.disconnect();
@@ -133,6 +135,7 @@ async function bootstrap(): Promise<void> {
     },
     onRoomState: (msg: RoomStateMessage) => {
       currentRoomCode = msg.roomCode;
+      localPlayerId = msg.localPlayerId;
       isHost = msg.hostId === msg.localPlayerId;
       gameClient.setHost(isHost);
       setRoomQueryParam(msg.roomCode);
@@ -145,6 +148,7 @@ async function bootstrap(): Promise<void> {
       }
     },
     onMatchStart: (msg: MatchStartMessage) => {
+      localPlayerId = msg.localPlayerId;
       lobbyUI.hideAll();
       hudUI.hideMatchOver();
       hudUI.hideUpgradeOffer();
@@ -164,7 +168,7 @@ async function bootstrap(): Promise<void> {
       hudUI.hideUpgradeOffer();
       gameClient.setUpgradeOfferActive(false);
       gameClient.freezeForMatchOver();
-      hudUI.showMatchOver(msg, isHost);
+      hudUI.showMatchOver(msg, isHost, localPlayerId);
     },
     onLatency: (ms) => {
       gameClient.setLatency(ms);

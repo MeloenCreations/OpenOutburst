@@ -6,6 +6,7 @@ import {
   type MapObstacle,
   type PlayerLifeState,
   type SnapshotSupplyDrop,
+  type StormState,
   type ZombieArchetype,
 } from '@openoutburst/shared';
 
@@ -37,6 +38,7 @@ export interface MinimapRenderState {
   zombies: readonly MinimapZombie[];
   localPlayerId: string;
   supplyDrops?: readonly SnapshotSupplyDrop[];
+  storm?: StormState;
 }
 
 const MINIMAP_CSS_SIZE = 172;
@@ -187,6 +189,54 @@ export class Minimap {
     ctx.lineTo(size - 1, size - 1);
     ctx.lineTo(size - 1, size - tick);
     ctx.stroke();
+
+    // Pass 0.5: Shrinking Toxic Storm Ring & Next Safe Zone
+    if (state.storm) {
+      const scx = state.storm.currentX * scale;
+      const scy = state.storm.currentY * scale;
+      const scr = Math.max(0, state.storm.currentRadius * scale);
+
+      // Translucent toxic fog outside current safe zone using even-odd fill rule
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, size, size);
+      if (scr > 0.5) {
+        ctx.moveTo(scx + scr, scy);
+        ctx.arc(scx, scy, scr, 0, Math.PI * 2);
+      }
+      ctx.fillStyle = 'rgba(11, 46, 22, 0.45)';
+      ctx.fill('evenodd');
+      ctx.restore();
+
+      // Solid glowing #4ade80 current storm boundary
+      if (scr > 0.5) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(scx, scy, scr, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(34, 197, 94, 0.36)';
+        ctx.lineWidth = 3.2;
+        ctx.stroke();
+        ctx.strokeStyle = '#4ade80';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Dashed white next safe circle
+      if (state.storm.nextRadius > 0) {
+        const snx = state.storm.nextX * scale;
+        const sny = state.storm.nextY * scale;
+        const snr = Math.max(0.5, state.storm.nextRadius * scale);
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(snx, sny, snr, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.82)';
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
 
     // Pass 1: Regular zombies (2px dots)
     for (const z of state.zombies) {
@@ -339,6 +389,23 @@ export class Minimap {
         p.lifeState === 'downed'
           ? toCssHex(COLORS.telegraphRed)
           : toCssHex(COLORS.playerElectric);
+      ctx.fill();
+      ctx.strokeStyle = '#0d1117';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    // Pass 4.5: Enemy BR players (crimson #ff2a6d dots when visible in snapshot)
+    for (const p of state.players) {
+      if (p.id === state.localPlayerId || !p.isEnemy || p.lifeState === 'spectating') {
+        continue;
+      }
+      const ex = p.x * scale;
+      const ey = p.y * scale;
+
+      ctx.beginPath();
+      ctx.arc(ex, ey, 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ff2a6d';
       ctx.fill();
       ctx.strokeStyle = '#0d1117';
       ctx.lineWidth = 1;

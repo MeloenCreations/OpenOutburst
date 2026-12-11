@@ -1,5 +1,6 @@
 import {
   BOSS_DEFS,
+  BR_MEDKIT_HEAL_RATIO,
   BR_PVP_GRACE_SEC,
   COLORS,
   COOP_BLEEDOUT_SEC,
@@ -16,6 +17,7 @@ import {
   MINI_BOSS_HP_MULTIPLIER,
   MINI_BOSS_RADIUS_MULTIPLIER,
   MINI_BOSS_SCORE_MULTIPLIER,
+  PICKUP_COLLECT_RADIUS,
   PLAYER_BASE_HP,
   PLAYER_BASE_PICKUP_RADIUS,
   PLAYER_DASH_COOLDOWN_SEC,
@@ -53,6 +55,7 @@ import {
   type MapHazard,
   type MatchOverMessage,
   type ModifierUpgradeId,
+  type PickupKind,
   type PlayerLifeState,
   type PlayerMatchSummary,
   type PlayerMoveState,
@@ -62,10 +65,12 @@ import {
   type SimEvent,
   type SnapshotBullet,
   type SnapshotMessage,
+  type SnapshotPickup,
   type SnapshotPlayer,
   type SnapshotSupplyDrop,
   type SnapshotXpOrb,
   type SnapshotZombie,
+  type StormState,
   type SubWeaponId,
   type SurvivalUpgradeId,
   type UpgradeCard,
@@ -81,6 +86,7 @@ import {
   type BossStepContext,
   type PendingBeam,
 } from './BossController.js';
+import { StormController, type StormPhaseSpec } from './StormController.js';
 import {
   createSubWeaponRuntimeState,
   stepPlayerSubWeapons,
@@ -154,6 +160,36 @@ const BIO_NOVA_CHILD_RANGE = 190;
 const BIO_NOVA_CHILD_RADIUS = 6;
 const BIO_NOVA_CHILD_SLOW_FACTOR = 0.75;
 const BIO_NOVA_CHILD_SLOW_SEC = 1.8;
+const STORM_EVENT_INTERVAL_SEC = 0.5;
+const BR_MAX_ACTIVE_ZOMBIES = 85;
+const BR_STARTER_SHAMBLERS_PER_PLAYER = 2;
+const BR_ZOMBIE_STORM_DECAY_BUFFER_PX = 240;
+const BR_ZOMBIE_STORM_DECAY_DPS = 45;
+const BR_LOOT_PINATA_GEM_COUNT = 7;
+
+const BR_PHASE_1_POOL: readonly ZombieArchetype[] = ['shambler', 'sprinter'];
+const BR_PHASE_2_POOL: readonly ZombieArchetype[] = [
+  'shambler',
+  'sprinter',
+  'spitter',
+  'bloater',
+];
+const BR_PHASE_3_POOL: readonly ZombieArchetype[] = [
+  'shambler',
+  'sprinter',
+  'spitter',
+  'bloater',
+  'brute',
+  'mortar_husk',
+  'necro_lich',
+];
+const BR_PHASE_4_ELITE_POOL: readonly ZombieArchetype[] = [
+  'brute',
+  'spitter',
+  'bloater',
+  'mortar_husk',
+  'necro_lich',
+];
 
 export interface GameSimulationConfig {
   seed: number;
@@ -163,10 +199,20 @@ export interface GameSimulationConfig {
   pvpGraceSec?: number;
   mapOverride?: GeneratedMap;
   autoWaves?: boolean;
+  autoSpawns?: boolean;
+  stormPhases?: readonly StormPhaseSpec[];
   initialWave?: number;
   supplyDropIntervalSec?: number;
   onMatchOver?: (msg: MatchOverMessage) => void;
   onUpgradeOffer?: (playerId: string, offer: UpgradeOfferMessage) => void;
+}
+
+export interface SimPickup extends SpatialItem {
+  readonly id: number;
+  readonly kind: PickupKind;
+  x: number;
+  y: number;
+  readonly radius: number;
 }
 
 export interface SimXpOrb extends SpatialItem {
@@ -239,6 +285,9 @@ export interface SimPlayer extends PlayerMoveState, SpatialItem, PlayerUpgradeSt
   queuedInput: SimPlayerInput;
   toxicEventAccumSec: number;
   toxicDamageAccum: number;
+  stormEventAccumSec: number;
+  stormDamageAccum: number;
+  placement?: number;
 }
 
 export interface SimProjectile {
@@ -301,20 +350,25 @@ export class GameSimulation {
     readonly supplyDropIntervalSec: number;
   };
   private readonly difficultyMods: DifficultyModifiers;
+  private readonly autoBrSpawns: boolean;
+  private readonly storm: StormController | null = null;
   private readonly map: GeneratedMap;
   private readonly prng: Prng;
   private readonly playerGrid: SpatialHashGrid<SimPlayer>;
   private readonly zombieGrid: SpatialHashGrid<SimZombie>;
   private readonly obstacleGrid: SpatialHashGrid<ObstacleSpatialItem>;
   private readonly xpOrbGrid: SpatialHashGrid<SimXpOrb>;
+  private readonly pickupGrid: SpatialHashGrid<SimPickup>;
   private readonly players = new Map<string, SimPlayer>();
   private readonly zombies = new Map<number, SimZombie>();
   private readonly xpOrbs = new Map<number, SimXpOrb>();
+  private readonly pickups = new Map<number, SimPickup>();
   private readonly detonatedZombieIds = new Set<number>();
   private readonly playerScratch: SimPlayer[] = [];
   private readonly zombieScratch: SimZombie[] = [];
   private readonly obstacleScratch: ObstacleSpatialItem[] = [];
   private readonly xpOrbScratch: SimXpOrb[] = [];
+  private readonly pickupScratch: SimPickup[] = [];
   private readonly splashZombieScratch: SimZombie[] = [];
   private readonly splashPlayerScratch: SimPlayer[] = [];
   private readonly chainZombieScratch: SimZombie[] = [];
@@ -340,10 +394,18 @@ export class GameSimulation {
   private nextBulletId = 1;
   private nextZombieId = 1;
   private nextXpOrbId = 1;
+  private nextPickupId = 1;
   private nextTempHazardId = 100000;
   private nextSupplyDropId = 1;
   private supplyDropTimerSec: number;
   private nextSpawnIndex = 0;
+
+  // Battle Royale state
+  private brSpawnsInitialized = false;
+  private brSpawnTimerSec = 2.0;
+  private brFinalMiniBossSpawned = false;
+  private brCombatantsCaptured = false;
+  private totalCombatantsAtStart = 0;
 
   // Co-op wave & scoring state
   private wave = 1;
@@ -376,6 +438,10 @@ export class GameSimulation {
       autoWaves: config.autoWaves ?? config.mode === 'coop',
       supplyDropIntervalSec,
     };
+    this.autoBrSpawns =
+      config.autoSpawns ??
+      config.autoWaves ??
+      (config.mode === 'br' && config.mapOverride === undefined);
     this.supplyDropTimerSec = supplyDropIntervalSec;
     this.difficultyMods = DIFFICULTY_PRESETS[config.difficulty];
     this.onMatchOver = config.onMatchOver;
@@ -388,10 +454,15 @@ export class GameSimulation {
     this.graceRemainingSec =
       config.pvpGraceSec ?? (config.mode === 'br' ? BR_PVP_GRACE_SEC : 0);
 
+    if (config.mode === 'br') {
+      this.storm = new StormController(worldSize, this.prng, config.stormPhases);
+    }
+
     this.playerGrid = new SpatialHashGrid<SimPlayer>(SPATIAL_CELL_SIZE);
     this.zombieGrid = new SpatialHashGrid<SimZombie>(SPATIAL_CELL_SIZE);
     this.obstacleGrid = new SpatialHashGrid<ObstacleSpatialItem>(SPATIAL_CELL_SIZE);
     this.xpOrbGrid = new SpatialHashGrid<SimXpOrb>(SPATIAL_CELL_SIZE);
+    this.pickupGrid = new SpatialHashGrid<SimPickup>(SPATIAL_CELL_SIZE);
 
     for (const obs of this.map.obstacles) {
       if (obs.shape === 'circle') {
@@ -450,6 +521,34 @@ export class GameSimulation {
 
   public getXpOrbs(): ReadonlyArray<SimXpOrb> {
     return Array.from(this.xpOrbs.values());
+  }
+
+  public getPickups(): ReadonlyArray<SimPickup> {
+    return Array.from(this.pickups.values());
+  }
+
+  public spawnPickup(kind: PickupKind, x: number, y: number): SimPickup {
+    const pad = 20;
+    const minBound = pad;
+    const maxBound = Math.max(minBound + 4, this.map.worldSize - pad);
+    const pickup: SimPickup = {
+      id: this.nextPickupId++,
+      kind,
+      x: clamp(x, minBound, maxBound),
+      y: clamp(y, minBound, maxBound),
+      radius: 0,
+    };
+    this.pickups.set(pickup.id, pickup);
+    this.pickupGrid.insert(pickup);
+    return pickup;
+  }
+
+  public getStormState(): StormState | undefined {
+    return this.storm?.getState();
+  }
+
+  public getStormController(): StormController | null {
+    return this.storm;
   }
 
   public getPendingFriendlyMortars(): ReadonlyArray<PendingFriendlyMortar> {
@@ -837,6 +936,11 @@ export class GameSimulation {
     }
     this.events = [];
 
+    if (this.config.mode === 'br' && !this.brCombatantsCaptured && this.players.size > 0) {
+      this.brCombatantsCaptured = true;
+      this.totalCombatantsAtStart = this.players.size;
+    }
+
     if (this.config.mode === 'coop' && !this.waveInitialized && this.players.size > 0) {
       this.waveInitialized = true;
       if (this.config.autoWaves) {
@@ -844,11 +948,25 @@ export class GameSimulation {
       }
     }
 
+    if (
+      this.config.mode === 'br' &&
+      this.autoBrSpawns &&
+      !this.brSpawnsInitialized &&
+      this.players.size > 0
+    ) {
+      this.brSpawnsInitialized = true;
+      this.spawnBrStarterZombies();
+    }
+
     this.stepTempHazards(dt);
     this.stepBurnPools(dt);
     const activeHazards = this.getActiveHazards();
 
     this.stepPlayers(dt, activeHazards);
+    this.stepPickups();
+    if (this.config.mode === 'br') {
+      this.stepBrStorm(dt);
+    }
     this.stepSubWeapons(dt);
     this.stepProximityRevives(dt);
     this.stepZombies(dt);
@@ -866,6 +984,9 @@ export class GameSimulation {
         this.stepCoopWaves(dt);
       }
       this.checkCoopTeamWipe();
+    } else if (this.config.mode === 'br') {
+      this.stepBrZombies(dt);
+      this.checkBrVictoryRoyale();
     }
   }
 
@@ -958,7 +1079,12 @@ export class GameSimulation {
         y: Math.round(o.y),
         value: o.value,
       })),
-      pickups: [],
+      pickups: Array.from(this.pickups.values(), (p): SnapshotPickup => ({
+        id: p.id,
+        kind: p.kind,
+        x: Math.round(p.x),
+        y: Math.round(p.y),
+      })),
       supplyDrops: this.supplyDrops.map((d): SnapshotSupplyDrop => {
         const snap: SnapshotSupplyDrop = {
           id: d.id,
@@ -992,6 +1118,9 @@ export class GameSimulation {
       snapshot.score = this.getScoreState();
     } else if (this.config.mode === 'br') {
       snapshot.graceRemainingSec = Number(this.graceRemainingSec.toFixed(2));
+      if (this.storm) {
+        snapshot.storm = this.storm.getState();
+      }
     }
 
     return snapshot;
@@ -1055,6 +1184,8 @@ export class GameSimulation {
       queuedInput: createEmptyInput(),
       toxicEventAccumSec: 0,
       toxicDamageAccum: 0,
+      stormEventAccumSec: 0,
+      stormDamageAccum: 0,
     };
   }
 
@@ -1265,16 +1396,7 @@ export class GameSimulation {
             if (owner) {
               owner.playerKills += 1;
             }
-            this.events.push({
-              kind: 'kill',
-              x: Math.round(target.x),
-              y: Math.round(target.y),
-              victimId: target.id,
-              victimName: target.nickname,
-              killerId: ownerId,
-              killerName: owner?.nickname,
-              isPlayerKill: true,
-            });
+            this.handleBrPlayerEliminated(target, ownerId, owner?.nickname);
           }
         }
       }
@@ -1529,7 +1651,13 @@ export class GameSimulation {
         )
       ) {
         zombie.contactCooldownSec = ZOMBIE_CONTACT_COOLDOWN_SEC;
-        this.damagePlayer(player, zombie.contactDamage, 'normal');
+        const eliminated = this.damagePlayer(player, zombie.contactDamage, 'normal');
+        if (eliminated && this.config.mode === 'br') {
+          const killerName = zombie.isBoss
+            ? BOSS_DEFS[zombie.archetype as BossArchetype].name
+            : ZOMBIE_DEFS[zombie.archetype as ZombieArchetype].name;
+          this.handleBrPlayerEliminated(player, `zombie:${zombie.id}`, killerName);
+        }
         break;
       }
     }
@@ -1565,7 +1693,9 @@ export class GameSimulation {
         if (player.lifeState !== 'alive') continue;
         if (player.dashTimeRemainingSec > 0 || player.invulnTimerSec > 0) continue;
         if (distSq(mortar.x, mortar.y, player.x, player.y) <= rSq) {
-          this.damagePlayer(player, mortar.damage, 'normal');
+          if (this.damagePlayer(player, mortar.damage, 'normal') && this.config.mode === 'br') {
+            this.handleBrPlayerEliminated(player, 'zombie:mortar', 'Mortar Husk');
+          }
         }
       }
     }
@@ -1831,7 +1961,10 @@ export class GameSimulation {
         const closestY = beam.y + aby * t;
         if (distSq(player.x, player.y, closestX, closestY) <= hitRadiusSq) {
           beam.tickDamageCooldownByPlayer.set(player.id, 0.25);
-          this.damagePlayer(player, beam.damage, 'normal');
+          if (this.damagePlayer(player, beam.damage, 'normal') && this.config.mode === 'br') {
+            const bossName = BOSS_DEFS[boss.archetype as BossArchetype]?.name ?? 'Boss';
+            this.handleBrPlayerEliminated(player, `boss:${boss.id}`, bossName);
+          }
         }
       }
 
@@ -2006,6 +2139,464 @@ export class GameSimulation {
     };
 
     this.onMatchOver?.(this.matchOverMessage);
+  }
+
+  private stepPickups(): void {
+    if (this.pickups.size === 0) return;
+
+    const collectRadiusSq = PICKUP_COLLECT_RADIUS * PICKUP_COLLECT_RADIUS;
+    for (const player of this.players.values()) {
+      if (player.lifeState !== 'alive') continue;
+
+      const candidates = this.pickupGrid.queryCircle(
+        player.x,
+        player.y,
+        PICKUP_COLLECT_RADIUS,
+        this.pickupScratch,
+      );
+      for (const pickup of candidates) {
+        if (!this.pickups.has(pickup.id)) continue;
+        if (distSq(player.x, player.y, pickup.x, pickup.y) > collectRadiusSq) {
+          continue;
+        }
+
+        this.pickups.delete(pickup.id);
+        this.pickupGrid.remove(pickup);
+
+        if (pickup.kind === 'medkit') {
+          const healTarget = Math.round(player.maxHp * BR_MEDKIT_HEAL_RATIO);
+          const prevHp = player.hp;
+          player.hp = Math.min(player.maxHp, player.hp + healTarget);
+          const healed = Math.max(0, Math.round(player.hp - prevHp));
+          if (healed > 0) {
+            this.events.push({
+              kind: 'hit',
+              x: Math.round(player.x),
+              y: Math.round(player.y),
+              amount: healed,
+              style: 'heal',
+              targetId: player.id,
+            });
+          }
+        } else if (pickup.kind === 'upgrade_orb') {
+          const offer = rollUpgradeOffer(player, this.prng);
+          player.upgradeQueue.push(offer);
+          this.onUpgradeOffer?.(player.id, {
+            type: 'upgrade_offer',
+            queueCount: player.upgradeQueue.length,
+            choices: player.upgradeQueue[0]!,
+          });
+          this.events.push({
+            kind: 'levelUp',
+            playerId: player.id,
+            level: player.level,
+          });
+        }
+      }
+    }
+  }
+
+  private stepBrStorm(dt: number): void {
+    if (!this.storm) return;
+
+    this.storm.step(dt);
+    const dps = this.storm.getDps();
+    if (dps <= 0) return;
+
+    for (const player of this.players.values()) {
+      if (player.lifeState !== 'alive') continue;
+
+      if (!this.storm.isOutsideStorm(player.x, player.y)) {
+        player.stormEventAccumSec = 0;
+        player.stormDamageAccum = 0;
+        continue;
+      }
+
+      // Storm DoT intentionally bypasses dash i-frames so the storm cannot be cheesed
+      player.timeSinceDamageSec = 0;
+      const dmg = dps * dt;
+      let remaining = dmg;
+      if (player.shield > 0) {
+        const absorbed = Math.min(player.shield, remaining);
+        player.shield -= absorbed;
+        remaining -= absorbed;
+      }
+      if (remaining > 0) {
+        player.hp = Math.max(0, player.hp - remaining);
+      }
+
+      player.stormEventAccumSec += dt;
+      player.stormDamageAccum += dmg;
+
+      if (player.stormEventAccumSec + 1e-6 >= STORM_EVENT_INTERVAL_SEC || player.hp <= 0) {
+        this.events.push({
+          kind: 'hit',
+          x: Math.round(player.x),
+          y: Math.round(player.y),
+          amount: Math.max(1, Math.round(player.stormDamageAccum)),
+          style: 'burn',
+          targetId: player.id,
+        });
+        player.stormEventAccumSec = 0;
+        player.stormDamageAccum = 0;
+      }
+
+      if (player.hp <= 0) {
+        this.handleBrPlayerEliminated(player, 'storm', 'Toxic Storm');
+      }
+    }
+  }
+
+  private handleBrPlayerEliminated(
+    victim: SimPlayer,
+    killerId: string,
+    killerName?: string,
+  ): void {
+    if (this.config.mode !== 'br') {
+      victim.hp = 0;
+      victim.lifeState = 'spectating';
+      return;
+    }
+    if (victim.placement !== undefined) {
+      return;
+    }
+
+    let otherAliveCount = 0;
+    for (const p of this.players.values()) {
+      if (p.id !== victim.id && p.lifeState === 'alive') {
+        otherAliveCount += 1;
+      }
+    }
+
+    victim.placement = otherAliveCount + 1;
+    victim.hp = 0;
+    victim.lifeState = 'spectating';
+
+    const rx = Math.round(victim.x);
+    const ry = Math.round(victim.y);
+    this.events.push({
+      kind: 'kill',
+      x: rx,
+      y: ry,
+      victimId: victim.id,
+      victimName: victim.nickname,
+      killerId,
+      killerName,
+      isPlayerKill: true,
+    });
+
+    // Kill-Bounty Loot Piñata (SPEC §6.2)
+    const totalXp = Math.round(60 + victim.level * 28);
+    const gemCount = BR_LOOT_PINATA_GEM_COUNT;
+    const baseValue = Math.floor(totalXp / gemCount);
+    const remainder = totalXp % gemCount;
+    const orbMin = XP_ORB_RADIUS + 4;
+    const orbMax = Math.max(orbMin + 4, this.map.worldSize - XP_ORB_RADIUS - 4);
+
+    for (let i = 0; i < gemCount; i++) {
+      const value = baseValue + (i < remainder ? 1 : 0);
+      if (value <= 0) continue;
+      const angle = (i * Math.PI * 2) / gemCount + this.prng.range(-0.18, 0.18);
+      const distPx = this.prng.range(35, 70);
+      const orb: SimXpOrb = {
+        id: this.nextXpOrbId++,
+        x: clamp(victim.x + Math.cos(angle) * distPx, orbMin, orbMax),
+        y: clamp(victim.y + Math.sin(angle) * distPx, orbMin, orbMax),
+        radius: XP_ORB_RADIUS,
+        value,
+      };
+      this.xpOrbs.set(orb.id, orb);
+      this.xpOrbGrid.insert(orb);
+    }
+
+    this.spawnPickup('medkit', victim.x - 26, victim.y);
+    this.spawnPickup('upgrade_orb', victim.x + 26, victim.y);
+
+    this.events.push({
+      kind: 'explosion',
+      x: rx,
+      y: ry,
+      radius: 90,
+      color: COLORS.playerAmber,
+    });
+  }
+
+  private spawnBrStarterZombies(): void {
+    for (const player of this.players.values()) {
+      if (player.lifeState !== 'alive') continue;
+      for (let i = 0; i < BR_STARTER_SHAMBLERS_PER_PLAYER; i++) {
+        if (this.zombies.size >= BR_MAX_ACTIVE_ZOMBIES) return;
+        const pos = this.findClearRingPositionAround(
+          player.x,
+          player.y,
+          260,
+          340,
+          ZOMBIE_DEFS.shambler.radius,
+        );
+        this.spawnZombie('shambler', pos.x, pos.y);
+      }
+    }
+  }
+
+  private stepBrZombies(dt: number): void {
+    if (!this.storm) return;
+
+    const circle = this.storm.getCurrentCircle();
+    const decayRadius = circle.radius + BR_ZOMBIE_STORM_DECAY_BUFFER_PX;
+    const decayRadiusSq = decayRadius * decayRadius;
+    const decayDmg = BR_ZOMBIE_STORM_DECAY_DPS * dt;
+
+    for (const zombie of Array.from(this.zombies.values())) {
+      if (zombie.hp <= 0) continue;
+      if (distSq(zombie.x, zombie.y, circle.x, circle.y) > decayRadiusSq) {
+        zombie.hp -= decayDmg;
+        if (zombie.hp <= 0) {
+          this.zombieGrid.remove(zombie);
+          this.zombies.delete(zombie.id);
+          zombie.hp = 0;
+        }
+      }
+    }
+
+    if (!this.autoBrSpawns) {
+      return;
+    }
+
+    const stormPhase = this.storm.getPhase();
+    if (stormPhase >= 4 && !this.brFinalMiniBossSpawned) {
+      this.brFinalMiniBossSpawned = true;
+      const candidateIndex = Math.floor(this.prng.next() * MINI_BOSS_CANDIDATES.length);
+      const miniArch = MINI_BOSS_CANDIDATES[candidateIndex] ?? 'brute';
+      const miniRadius = Math.round(
+        ZOMBIE_DEFS[miniArch].radius * MINI_BOSS_RADIUS_MULTIPLIER,
+      );
+      const nextCircle = this.storm.getNextCircle();
+      const pos = this.findClearBrCircleSpawnPosition(
+        nextCircle.x,
+        nextCircle.y,
+        Math.max(80, Math.min(200, Math.max(nextCircle.radius, circle.radius * 0.5))),
+        miniRadius,
+        false,
+      );
+      this.spawnZombie(miniArch, pos.x, pos.y, { isMiniBoss: true });
+    }
+
+    this.brSpawnTimerSec -= dt;
+    if (this.brSpawnTimerSec > 0) {
+      return;
+    }
+    this.brSpawnTimerSec = clamp(2.6 - (stormPhase - 1) * 0.3, 1.3, 2.6);
+
+    if (this.zombies.size >= BR_MAX_ACTIVE_ZOMBIES) {
+      return;
+    }
+
+    let aliveCount = 0;
+    for (const p of this.players.values()) {
+      if (p.lifeState === 'alive') {
+        aliveCount += 1;
+      }
+    }
+    if (aliveCount === 0) return;
+
+    const batch = Math.min(
+      Math.max(2, Math.min(4, Math.ceil(aliveCount * 0.5) + (stormPhase >= 3 ? 1 : 0))),
+      BR_MAX_ACTIVE_ZOMBIES - this.zombies.size,
+    );
+    const spawnRadius = Math.max(120, circle.radius * 0.9);
+
+    for (let i = 0; i < batch; i++) {
+      const arch = this.pickBrPhaseArchetype(stormPhase);
+      const def = ZOMBIE_DEFS[arch];
+      const pos = this.findClearBrCircleSpawnPosition(
+        circle.x,
+        circle.y,
+        spawnRadius,
+        def.radius,
+        true,
+      );
+      this.spawnZombie(arch, pos.x, pos.y);
+    }
+  }
+
+  private pickBrPhaseArchetype(phase: number): ZombieArchetype {
+    const pool =
+      phase <= 1
+        ? BR_PHASE_1_POOL
+        : phase === 2
+          ? BR_PHASE_2_POOL
+          : phase === 3
+            ? BR_PHASE_3_POOL
+            : BR_PHASE_4_ELITE_POOL;
+
+    let totalWeight = 0;
+    for (const arch of pool) {
+      totalWeight += ZOMBIE_DEFS[arch].spawnWeight;
+    }
+
+    let roll = this.prng.next() * totalWeight;
+    for (const arch of pool) {
+      roll -= ZOMBIE_DEFS[arch].spawnWeight;
+      if (roll <= 0) {
+        return arch;
+      }
+    }
+    return pool[0] ?? 'shambler';
+  }
+
+  private isPositionClearOfObstacles(x: number, y: number, entityRadius: number): boolean {
+    const hits = this.obstacleGrid.queryCircle(x, y, entityRadius + 10, this.obstacleScratch);
+    for (const item of hits) {
+      if (resolveCircleObstacle({ x, y, r: entityRadius + 6 }, item.obstacle) !== null) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private findClearRingPositionAround(
+    cx: number,
+    cy: number,
+    minDist: number,
+    maxDist: number,
+    entityRadius: number,
+  ): { x: number; y: number } {
+    const minBound = WORLD_EDGE_PADDING;
+    const maxBound = Math.max(minBound + 10, this.map.worldSize - WORLD_EDGE_PADDING);
+
+    let fallbackX = clamp(cx + minDist, minBound, maxBound);
+    let fallbackY = clamp(cy, minBound, maxBound);
+
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const angle = this.prng.next() * Math.PI * 2;
+      const distPx = this.prng.range(minDist, maxDist);
+      const px = clamp(cx + Math.cos(angle) * distPx, minBound, maxBound);
+      const py = clamp(cy + Math.sin(angle) * distPx, minBound, maxBound);
+      if (attempt === 0) {
+        fallbackX = px;
+        fallbackY = py;
+      }
+      if (this.isPositionClearOfObstacles(px, py, entityRadius)) {
+        return { x: px, y: py };
+      }
+    }
+
+    return { x: fallbackX, y: fallbackY };
+  }
+
+  private findClearBrCircleSpawnPosition(
+    cx: number,
+    cy: number,
+    maxRadius: number,
+    entityRadius: number,
+    avoidPlayers: boolean,
+  ): { x: number; y: number } {
+    const minBound = WORLD_EDGE_PADDING;
+    const maxBound = Math.max(minBound + 10, this.map.worldSize - WORLD_EDGE_PADDING);
+
+    let fallbackX = clamp(cx, minBound, maxBound);
+    let fallbackY = clamp(cy, minBound, maxBound);
+    let obstacleClearFallback: { x: number; y: number } | null = null;
+
+    for (let attempt = 0; attempt < 14; attempt++) {
+      const angle = this.prng.next() * Math.PI * 2;
+      const distPx = Math.sqrt(this.prng.next()) * maxRadius;
+      const px = clamp(cx + Math.cos(angle) * distPx, minBound, maxBound);
+      const py = clamp(cy + Math.sin(angle) * distPx, minBound, maxBound);
+      if (attempt === 0) {
+        fallbackX = px;
+        fallbackY = py;
+      }
+
+      if (!this.isPositionClearOfObstacles(px, py, entityRadius)) {
+        continue;
+      }
+      obstacleClearFallback = { x: px, y: py };
+
+      if (avoidPlayers) {
+        const nearPlayers = this.playerGrid.queryCircle(px, py, 200, this.playerScratch);
+        const hasAliveNear = nearPlayers.some((p) => p.lifeState === 'alive');
+        if (hasAliveNear) {
+          continue;
+        }
+      }
+
+      return { x: px, y: py };
+    }
+
+    return obstacleClearFallback ?? { x: fallbackX, y: fallbackY };
+  }
+
+  private checkBrVictoryRoyale(): void {
+    if (!this.brCombatantsCaptured || this.matchEnded) {
+      return;
+    }
+
+    let aliveCount = 0;
+    let survivor: SimPlayer | undefined;
+    for (const p of this.players.values()) {
+      if (p.lifeState === 'alive') {
+        aliveCount += 1;
+        survivor = p;
+      }
+    }
+
+    const shouldEnd =
+      (this.totalCombatantsAtStart >= 2 && aliveCount <= 1) ||
+      (this.totalCombatantsAtStart === 1 && aliveCount === 0);
+    if (!shouldEnd) {
+      return;
+    }
+
+    let winnerId: string | undefined;
+    if (aliveCount === 1 && survivor) {
+      survivor.placement = 1;
+      winnerId = survivor.id;
+    }
+
+    const sortedPlayers = Array.from(this.players.values())
+      .sort(
+        (a, b) =>
+          (a.placement ?? Number.MAX_SAFE_INTEGER) -
+          (b.placement ?? Number.MAX_SAFE_INTEGER),
+      )
+      .map((p): PlayerMatchSummary => {
+        const entry: PlayerMatchSummary = {
+          id: p.id,
+          nickname: p.nickname,
+          isBot: p.isBot,
+          placement: p.placement ?? this.players.size,
+          weaponId: p.weaponId,
+          level: p.level,
+          zombieKills: p.kills,
+          playerKills: p.playerKills,
+          damageDealt: Math.round(p.damageDealt),
+          revives: p.revives,
+        };
+        if (p.evolvedWeaponId !== undefined) {
+          entry.evolvedWeaponId = p.evolvedWeaponId;
+        }
+        return entry;
+      });
+
+    const msg: MatchOverMessage = {
+      type: 'match_over',
+      mode: 'br',
+      victory: Boolean(winnerId),
+      summary: {
+        durationSec: Math.round(this.elapsedSec),
+        difficulty: this.config.difficulty,
+        players: sortedPlayers,
+      },
+      leaderboardUpdated: false,
+    };
+    if (winnerId !== undefined) {
+      msg.winnerId = winnerId;
+    }
+
+    this.matchEnded = true;
+    this.matchOverMessage = msg;
+    this.onMatchOver?.(msg);
   }
 
   private computeWaveTotal(wave: number): number {
@@ -2221,7 +2812,7 @@ export class GameSimulation {
         player.reviveProgress = 0;
         this.waveHadDown = true;
       } else {
-        player.lifeState = 'spectating';
+        this.handleBrPlayerEliminated(player, 'hazard', 'Toxic Puddle');
       }
     }
   }
@@ -2620,16 +3211,7 @@ export class GameSimulation {
       if (owner) {
         owner.playerKills += 1;
       }
-      this.events.push({
-        kind: 'kill',
-        x: Math.round(target.x),
-        y: Math.round(target.y),
-        victimId: target.id,
-        victimName: target.nickname,
-        killerId: ownerId,
-        killerName: owner?.nickname,
-        isPlayerKill: true,
-      });
+      this.handleBrPlayerEliminated(target, ownerId, owner?.nickname);
     }
   }
 
@@ -3163,7 +3745,9 @@ export class GameSimulation {
         continue;
       }
 
-      this.damagePlayer(target, bullet.damage, 'normal');
+      if (this.damagePlayer(target, bullet.damage, 'normal') && this.config.mode === 'br') {
+        this.handleBrPlayerEliminated(target, bullet.ownerId, 'Zombie');
+      }
       return true;
     }
 

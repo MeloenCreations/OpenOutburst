@@ -14,6 +14,7 @@ import type {
   ScoreState,
   SnapshotPlayer,
   SnapshotSupplyDrop,
+  StormState,
   UpgradeOfferMessage,
   WaveState,
 } from '@openoutburst/shared';
@@ -36,6 +37,10 @@ export interface HudUpdateMeta {
   graceRemainingSec?: number;
   wave?: WaveState;
   score?: ScoreState;
+  storm?: StormState;
+  aliveCount?: number;
+  totalPlayers?: number;
+  inStorm?: boolean;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -66,13 +71,16 @@ function formatDuration(totalSec: number): string {
 
 export class HudUI {
   private readonly callbacks: HudCallbacks;
+  private readonly stormVignetteEl: HTMLElement;
   private readonly hudEl: HTMLElement;
   private readonly upgradeDockEl: HTMLElement;
   private readonly matchOverEl: HTMLElement;
 
   private roomCode = '';
+  private mode: GameMode = 'coop';
   private copyTimer: number | null = null;
   private isHost = false;
+  private prevGraceRemainingSec = 0;
 
   // Top-left refs
   private roomBtn!: HTMLButtonElement;
@@ -90,6 +98,10 @@ export class HudUI {
   private waveStatusEl!: HTMLElement;
   private scoreValEl!: HTMLElement;
   private comboBadgeEl!: HTMLElement;
+  private brPill!: HTMLElement;
+  private brAliveEl!: HTMLElement;
+  private brStormEl!: HTMLElement;
+  private brDpsEl!: HTMLElement;
 
   // Boss health bar refs
   private bossBarEl!: HTMLElement;
@@ -99,8 +111,10 @@ export class HudUI {
   private bossHpTextEl!: HTMLElement;
   private bossHpFillEl!: HTMLElement;
 
-  // Top-right minimap
+  // Top-right minimap & killfeed
   private minimap!: Minimap;
+  private killfeedEl!: HTMLElement;
+  private readonly killfeedTimers = new Set<number>();
 
   // Center-bottom status alert banner
   private statusBannerEl!: HTMLElement;
@@ -129,6 +143,7 @@ export class HudUI {
 
   constructor(callbacks?: HudCallbacks) {
     this.callbacks = callbacks ?? {};
+    this.stormVignetteEl = this.resolveContainer('hud-storm-vignette', 'hud-storm-vignette');
     this.hudEl = this.resolveContainer('hud-overlay', 'hud-overlay is-hidden');
     this.upgradeDockEl = this.resolveContainer('hud-upgrade-dock', 'hud-upgrade-dock is-hidden');
     this.matchOverEl = this.resolveContainer('match-over-overlay', 'screen-overlay is-hidden');
@@ -137,6 +152,8 @@ export class HudUI {
 
   show(meta: { roomCode: string; mode: GameMode; difficulty: Difficulty; isHost: boolean }): void {
     this.roomCode = meta.roomCode;
+    this.mode = meta.mode;
+    this.prevGraceRemainingSec = 0;
     this.roomBtn.textContent = `ROOM: ${meta.roomCode}`;
 
     const modeLabel = meta.mode === 'coop' ? 'CO-OP' : 'BR';
@@ -144,9 +161,12 @@ export class HudUI {
     this.modePill.textContent = `${modeLabel} · ${diffLabel}`;
 
     this.setHost(meta.isHost);
+    this.stormVignetteEl.classList.remove('isOutsideStorm');
     this.graceBanner.classList.add('is-hidden');
     this.clearEventBanner();
+    this.clearKillfeed();
     this.coopPill.classList.add('is-hidden');
+    this.brPill.classList.add('is-hidden');
     this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
     this.lastBuildKey = '';
@@ -157,16 +177,43 @@ export class HudUI {
   }
 
   hide(): void {
+    this.prevGraceRemainingSec = 0;
+    this.stormVignetteEl.classList.remove('isOutsideStorm');
     this.hudEl.classList.add('is-hidden');
     this.graceBanner.classList.add('is-hidden');
     this.clearEventBanner();
+    this.clearKillfeed();
     this.coopPill.classList.add('is-hidden');
+    this.brPill.classList.add('is-hidden');
     this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
     this.lastBuildKey = '';
     this.buildBarEl.replaceChildren();
     this.hideUpgradeOffer();
     this.hideMatchOver();
+  }
+
+  pushKillfeed(killerName: string, victimName: string, isLocalInvolved = false): void {
+    const row = el('div', `hud-killfeed-row${isLocalInvolved ? ' is-local' : ''}`);
+    row.appendChild(el('span', 'hud-killfeed-killer', killerName));
+    row.appendChild(el('span', 'hud-killfeed-sep', '✕'));
+    row.appendChild(el('span', 'hud-killfeed-victim', victimName));
+    this.killfeedEl.appendChild(row);
+
+    while (this.killfeedEl.children.length > 5) {
+      this.killfeedEl.firstElementChild?.remove();
+    }
+
+    const fadeTimer = window.setTimeout(() => {
+      this.killfeedTimers.delete(fadeTimer);
+      row.classList.add('is-fading');
+    }, 5000);
+    const removeTimer = window.setTimeout(() => {
+      this.killfeedTimers.delete(removeTimer);
+      row.remove();
+    }, 5500);
+    this.killfeedTimers.add(fadeTimer);
+    this.killfeedTimers.add(removeTimer);
   }
 
   showEventBanner(text: string, tone: 'amber' | 'cyan' | 'gold'): void {
@@ -191,8 +238,9 @@ export class HudUI {
     zombies: readonly MinimapZombie[],
     localPlayerId: string,
     supplyDrops?: readonly SnapshotSupplyDrop[],
+    storm?: StormState,
   ): void {
-    this.minimap.render({ players, zombies, localPlayerId, supplyDrops });
+    this.minimap.render({ players, zombies, localPlayerId, supplyDrops, storm });
   }
 
   setHost(isHost: boolean): void {
@@ -211,15 +259,55 @@ export class HudUI {
     this.pingValEl.textContent = `${clampedPing} ms`;
     this.playersValEl.textContent = `${meta.playerCount}/${MAX_PLAYERS_PER_ROOM}`;
 
-    if (meta.graceRemainingSec !== undefined && meta.graceRemainingSec > 0) {
-      this.graceBanner.textContent = `PVP GRACE PERIOD: ${Math.ceil(meta.graceRemainingSec)}s`;
+    const outsideStorm = Boolean(meta.inStorm && player.lifeState === 'alive');
+    this.stormVignetteEl.classList.toggle('isOutsideStorm', outsideStorm);
+
+    const graceSec = meta.graceRemainingSec ?? 0;
+    if (graceSec > 0) {
+      this.graceBanner.textContent = `PVP GRACE PERIOD: ${Math.ceil(graceSec)}s`;
       this.graceBanner.classList.remove('is-hidden');
     } else {
       this.graceBanner.classList.add('is-hidden');
+      if (this.prevGraceRemainingSec > 0) {
+        this.showEventBanner('PVP ACTIVE — ELIMINATE ALL RIVALS!', 'amber');
+      }
     }
+    this.prevGraceRemainingSec = graceSec;
 
-    // Co-op Wave & Score HUD pill
-    if (meta.wave) {
+    // Mode Status Pill (BR Survivors/Storm vs Co-op Wave/Score)
+    if (this.mode === 'br') {
+      this.coopPill.classList.add('is-hidden');
+      this.bossBarEl.classList.add('is-hidden');
+      this.brPill.classList.remove('is-hidden');
+
+      const total = Math.max(1, meta.totalPlayers ?? meta.playerCount);
+      const alive = Math.max(0, meta.aliveCount ?? meta.playerCount);
+      this.brAliveEl.textContent = `ALIVE: ${alive} / ${total}`;
+
+      if (meta.storm) {
+        const phase = Math.max(1, meta.storm.phase);
+        const remSec = Math.max(0, Math.ceil(meta.storm.phaseTimeRemainingSec));
+        if (meta.storm.shrinking) {
+          this.brStormEl.textContent = `STORM PH ${phase} · SHRINKING ${remSec}s`;
+          this.brStormEl.classList.add('is-shrinking');
+        } else {
+          this.brStormEl.textContent = `STORM PH ${phase} · NEXT ${remSec}s`;
+          this.brStormEl.classList.remove('is-shrinking');
+        }
+
+        if (outsideStorm && meta.storm.dps > 0) {
+          this.brDpsEl.textContent = `${Math.round(meta.storm.dps)} DPS`;
+          this.brDpsEl.classList.remove('is-hidden');
+        } else {
+          this.brDpsEl.classList.add('is-hidden');
+        }
+      } else {
+        this.brStormEl.textContent = 'STORM PH 1 · STANDING BY';
+        this.brStormEl.classList.remove('is-shrinking');
+        this.brDpsEl.classList.add('is-hidden');
+      }
+    } else if (meta.wave) {
+      this.brPill.classList.add('is-hidden');
       this.coopPill.classList.remove('is-hidden');
       this.wavePrimaryEl.textContent = `WAVE ${meta.wave.wave}`;
 
@@ -268,6 +356,7 @@ export class HudUI {
         this.bossBarEl.classList.add('is-hidden');
       }
     } else {
+      this.brPill.classList.add('is-hidden');
       this.coopPill.classList.add('is-hidden');
       this.bossBarEl.classList.add('is-hidden');
     }
@@ -278,7 +367,10 @@ export class HudUI {
       this.statusBannerEl.textContent = `DOWNED — CRAWL TO TEAMMATE · BLEEDOUT ${bleedSec}s`;
       this.statusBannerEl.className = 'hud-status-banner is-downed';
     } else if (player.lifeState === 'spectating') {
-      this.statusBannerEl.textContent = 'SPECTATING — RESPAWNS ON WAVE CLEAR';
+      this.statusBannerEl.textContent =
+        this.mode === 'br'
+          ? 'ELIMINATED — SPECTATING SURVIVORS'
+          : 'SPECTATING — RESPAWNS ON WAVE CLEAR';
       this.statusBannerEl.className = 'hud-status-banner is-spectating';
     } else {
       this.statusBannerEl.className = 'hud-status-banner is-hidden';
@@ -422,8 +514,9 @@ export class HudUI {
     this.upgradeDockEl.replaceChildren();
   }
 
-  showMatchOver(msg: MatchOverMessage, isHost: boolean): void {
+  showMatchOver(msg: MatchOverMessage, isHost: boolean, localPlayerId?: string): void {
     this.isHost = isHost;
+    this.stormVignetteEl.classList.remove('isOutsideStorm');
     this.clearEventBanner();
     this.statusBannerEl.classList.add('is-hidden');
     this.hideUpgradeOffer();
@@ -431,52 +524,104 @@ export class HudUI {
 
     const shell = el('section', 'tactical-shell match-over-shell');
 
+    const sortedPlayers = [...msg.summary.players].sort((a, b) => {
+      if (a.placement !== b.placement) {
+        return a.placement - b.placement;
+      }
+      return b.zombieKills + b.playerKills - (a.zombieKills + a.playerKills);
+    });
+
+    const isBr = msg.mode === 'br';
+    const localEntry = localPlayerId
+      ? sortedPlayers.find((p) => p.id === localPlayerId)
+      : undefined;
+    const winnerEntry = msg.winnerId
+      ? sortedPlayers.find((p) => p.id === msg.winnerId)
+      : sortedPlayers[0];
+    const localWonBr = isBr && Boolean(msg.winnerId && msg.winnerId === localPlayerId);
+
     // Header
     const header = el('header', 'shell-header match-over-header');
     const titleStack = el('div', 'brand-stack');
-    const modeTag = msg.mode === 'coop' ? 'CO-OP EXTRACTION REPORT' : 'BATTLE ROYALE REPORT';
+    const modeTag = isBr ? 'BATTLE ROYALE REPORT' : 'CO-OP EXTRACTION REPORT';
     titleStack.appendChild(el('span', 'brand-eyebrow', modeTag));
 
-    const titleLabel = msg.victory ? 'VICTORY' : 'FULL TEAM WIPE';
-    const titleEl = el(
-      'h2',
-      `match-over-title ${msg.victory ? 'is-victory' : 'is-wipe'}`,
-      titleLabel,
-    );
+    let titleLabel: string;
+    let titleToneClass: string;
+    let badgeLabel: string;
+    let badgeToneClass: string;
+
+    if (isBr) {
+      if (localWonBr) {
+        titleLabel = 'VICTORY ROYALE';
+        titleToneClass = 'is-royale';
+        badgeLabel = '#1 PLACE · LAST SURVIVOR';
+        badgeToneClass = 'is-royale';
+      } else {
+        const placeNum = localEntry?.placement ?? sortedPlayers.length;
+        titleLabel = `MATCH COMPLETE — #${placeNum} PLACE`;
+        titleToneClass = placeNum <= 3 ? 'is-victory' : 'is-wipe';
+        badgeLabel = winnerEntry ? `WINNER: ${winnerEntry.nickname}` : 'MATCH COMPLETE';
+        badgeToneClass = placeNum <= 3 ? 'is-victory' : 'is-wipe';
+      }
+    } else {
+      titleLabel = msg.victory ? 'VICTORY' : 'FULL TEAM WIPE';
+      titleToneClass = msg.victory ? 'is-victory' : 'is-wipe';
+      badgeLabel = msg.victory ? 'SQUAD SURVIVED' : 'SQUAD ELIMINATED';
+      badgeToneClass = msg.victory ? 'is-victory' : 'is-wipe';
+    }
+
+    const titleEl = el('h2', `match-over-title ${titleToneClass}`, titleLabel);
     titleStack.appendChild(titleEl);
 
     const diffLabel = DIFFICULTY_PRESETS[msg.summary.difficulty].label.toUpperCase();
-    const badgeEl = el(
-      'div',
-      `match-over-badge ${msg.victory ? 'is-victory' : 'is-wipe'}`,
-      msg.victory ? 'SQUAD SURVIVED' : 'SQUAD ELIMINATED',
-    );
+    const badgeEl = el('div', `match-over-badge ${badgeToneClass}`, badgeLabel);
     header.appendChild(titleStack);
     header.appendChild(badgeEl);
     shell.appendChild(header);
 
     // Summary metrics grid
     const metricsGrid = el('div', 'match-over-metrics');
-    const metrics: Array<{ label: string; value: string; accent?: string }> = [
-      {
-        label: 'WAVE REACHED',
-        value:
-          msg.summary.waveReached !== undefined ? `WAVE ${msg.summary.waveReached}` : 'BR',
-      },
-      {
-        label: 'FINAL TEAM SCORE',
-        value: Math.max(0, Math.round(msg.summary.teamScore ?? 0)).toLocaleString('en-US'),
-        accent: 'is-cyan',
-      },
-      {
-        label: 'DURATION',
-        value: formatDuration(msg.summary.durationSec),
-      },
-      {
-        label: 'DIFFICULTY',
-        value: diffLabel,
-      },
-    ];
+    const metrics: Array<{ label: string; value: string; accent?: string }> = isBr
+      ? [
+          {
+            label: 'PLACEMENT',
+            value: localEntry ? `#${localEntry.placement}` : `#${sortedPlayers.length}`,
+            accent: localWonBr ? 'is-gold' : 'is-cyan',
+          },
+          {
+            label: 'PVP KILLS',
+            value: String(localEntry?.playerKills ?? 0),
+          },
+          {
+            label: 'ZOMBIE KILLS',
+            value: (localEntry?.zombieKills ?? 0).toLocaleString('en-US'),
+          },
+          {
+            label: 'DURATION',
+            value: formatDuration(msg.summary.durationSec),
+          },
+        ]
+      : [
+          {
+            label: 'WAVE REACHED',
+            value:
+              msg.summary.waveReached !== undefined ? `WAVE ${msg.summary.waveReached}` : 'BR',
+          },
+          {
+            label: 'FINAL TEAM SCORE',
+            value: Math.max(0, Math.round(msg.summary.teamScore ?? 0)).toLocaleString('en-US'),
+            accent: 'is-cyan',
+          },
+          {
+            label: 'DURATION',
+            value: formatDuration(msg.summary.durationSec),
+          },
+          {
+            label: 'DIFFICULTY',
+            value: diffLabel,
+          },
+        ];
 
     for (const metric of metrics) {
       const card = el('div', 'match-metric-card');
@@ -495,7 +640,9 @@ export class HudUI {
     // Per-player breakdown table
     const tablePanel = el('div', 'tactical-panel');
     const tableHeader = el('div', 'panel-header-row');
-    tableHeader.appendChild(el('span', 'panel-label', 'SQUAD PERFORMANCE BREAKDOWN'));
+    tableHeader.appendChild(
+      el('span', 'panel-label', isBr ? 'BATTLE ROYALE STANDINGS' : 'SQUAD PERFORMANCE BREAKDOWN'),
+    );
     if (msg.leaderboardUpdated) {
       tableHeader.appendChild(
         el('span', 'host-controls-tag is-host', 'LEADERBOARD UPDATED'),
@@ -508,19 +655,16 @@ export class HudUI {
 
     const thead = el('thead');
     const headRow = el('tr');
-    for (const col of ['Survivor', 'Weapon', 'Kills', 'Damage', 'Revives']) {
+    const columns = isBr
+      ? ['Place', 'Survivor', 'Weapon', 'PvP Kills', 'Zombies', 'Damage']
+      : ['Survivor', 'Weapon', 'Kills', 'Damage', 'Revives'];
+    for (const col of columns) {
       headRow.appendChild(el('th', undefined, col));
     }
     thead.appendChild(headRow);
     table.appendChild(thead);
 
     const tbody = el('tbody');
-    const sortedPlayers = [...msg.summary.players].sort((a, b) => {
-      if (a.placement !== b.placement) {
-        return a.placement - b.placement;
-      }
-      return b.zombieKills + b.playerKills - (a.zombieKills + a.playerKills);
-    });
 
     for (const p of sortedPlayers) {
       const row = el('tr');
@@ -531,6 +675,9 @@ export class HudUI {
       const survivorTd = el('td', 'match-cell-survivor');
       const nameWrap = el('div', 'match-survivor-wrap');
       nameWrap.appendChild(el('span', 'match-survivor-name', p.nickname));
+      if (localPlayerId && p.id === localPlayerId) {
+        nameWrap.appendChild(el('span', 'mini-badge badge-you', 'YOU'));
+      }
       if (p.isBot) {
         nameWrap.appendChild(el('span', 'mini-badge badge-bot', 'BOT'));
       }
@@ -548,20 +695,36 @@ export class HudUI {
       weaponWrap.appendChild(el('span', undefined, `${weaponName} · LV ${p.level}`));
       weaponTd.appendChild(weaponWrap);
 
-      const killsTotal = p.zombieKills + p.playerKills;
-      const killsTd = el('td', 'match-cell-num', killsTotal.toLocaleString('en-US'));
       const dmgTd = el(
         'td',
         'match-cell-num',
         Math.round(p.damageDealt).toLocaleString('en-US'),
       );
-      const revivesTd = el('td', 'match-cell-num', String(p.revives));
 
-      row.appendChild(survivorTd);
-      row.appendChild(weaponTd);
-      row.appendChild(killsTd);
-      row.appendChild(dmgTd);
-      row.appendChild(revivesTd);
+      if (isBr) {
+        const placeTd = el(
+          'td',
+          `match-cell-place${p.placement === 1 ? ' is-first' : ''}`,
+          `#${p.placement}`,
+        );
+        const pvpTd = el('td', 'match-cell-num', String(p.playerKills));
+        const zomTd = el('td', 'match-cell-num', p.zombieKills.toLocaleString('en-US'));
+        row.appendChild(placeTd);
+        row.appendChild(survivorTd);
+        row.appendChild(weaponTd);
+        row.appendChild(pvpTd);
+        row.appendChild(zomTd);
+        row.appendChild(dmgTd);
+      } else {
+        const killsTotal = p.zombieKills + p.playerKills;
+        const killsTd = el('td', 'match-cell-num', killsTotal.toLocaleString('en-US'));
+        const revivesTd = el('td', 'match-cell-num', String(p.revives));
+        row.appendChild(survivorTd);
+        row.appendChild(weaponTd);
+        row.appendChild(killsTd);
+        row.appendChild(dmgTd);
+        row.appendChild(revivesTd);
+      }
       tbody.appendChild(row);
     }
 
@@ -685,6 +848,16 @@ export class HudUI {
     this.coopPill.appendChild(this.scoreValEl);
     this.coopPill.appendChild(this.comboBadgeEl);
 
+    this.brPill = el('div', 'hud-br-pill is-hidden');
+    this.brAliveEl = el('span', 'hud-br-alive', 'ALIVE: 12 / 12');
+    const sepBr = el('span', 'hud-net-divider', '|');
+    this.brStormEl = el('span', 'hud-br-storm', 'STORM PH 1 · NEXT 20s');
+    this.brDpsEl = el('span', 'hud-br-dps is-hidden', '5 DPS');
+    this.brPill.appendChild(this.brAliveEl);
+    this.brPill.appendChild(sepBr);
+    this.brPill.appendChild(this.brStormEl);
+    this.brPill.appendChild(this.brDpsEl);
+
     // Top-center Boss Health Bar (right below Co-op Wave/Score pill)
     this.bossBarEl = el('div', 'hud-boss-bar is-hidden');
     this.bossBarEl.id = 'hud-boss-bar';
@@ -718,11 +891,13 @@ export class HudUI {
     this.eventBannerEl = el('div', 'hud-event-banner is-hidden');
     this.eventBannerEl.id = 'hud-event-banner';
     topCenter.appendChild(this.coopPill);
+    topCenter.appendChild(this.brPill);
     topCenter.appendChild(this.bossBarEl);
     topCenter.appendChild(this.graceBanner);
     topCenter.appendChild(this.eventBannerEl);
 
-    // Top-right tactical minimap
+    // Top-right tactical minimap + killfeed
+    const topRight = el('div', 'hud-top-right');
     const minimapBox = el('div', 'hud-minimap');
     minimapBox.id = 'hud-minimap';
     const minimapHeader = el('div', 'hud-minimap-header');
@@ -732,6 +907,11 @@ export class HudUI {
     this.minimap = new Minimap(minimapMount);
     minimapBox.appendChild(minimapHeader);
     minimapBox.appendChild(minimapMount);
+
+    this.killfeedEl = el('div', 'hud-killfeed');
+    this.killfeedEl.id = 'hud-killfeed';
+    topRight.appendChild(minimapBox);
+    topRight.appendChild(this.killfeedEl);
 
     // Center-bottom status alert banner (Downed / Spectating)
     this.statusBannerEl = el('div', 'hud-status-banner is-hidden');
@@ -829,10 +1009,20 @@ export class HudUI {
 
     this.hudEl.appendChild(topLeft);
     this.hudEl.appendChild(topCenter);
-    this.hudEl.appendChild(minimapBox);
+    this.hudEl.appendChild(topRight);
     this.hudEl.appendChild(this.statusBannerEl);
     this.hudEl.appendChild(bottomLeft);
     this.hudEl.appendChild(bottomRight);
+  }
+
+  private clearKillfeed(): void {
+    for (const timer of this.killfeedTimers) {
+      window.clearTimeout(timer);
+    }
+    this.killfeedTimers.clear();
+    if (this.killfeedEl) {
+      this.killfeedEl.replaceChildren();
+    }
   }
 
   private clearEventBanner(): void {
