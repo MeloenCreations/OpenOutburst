@@ -131,7 +131,10 @@ export class RoomManager {
           Number.isFinite(maybeWave)
             ? Math.max(1, Math.min(50, Math.trunc(maybeWave)))
             : undefined;
-        this.handleStartMatch(conn, seedOverride, waveOverride);
+        const maybeFastSupplyDrop = (msg as { fastSupplyDrop?: unknown }).fastSupplyDrop;
+        const fastSupplyDrop =
+          process.env.NODE_ENV !== 'production' && maybeFastSupplyDrop === true;
+        this.handleStartMatch(conn, seedOverride, waveOverride, fastSupplyDrop);
         return;
       }
       case 'input':
@@ -380,6 +383,7 @@ export class RoomManager {
     conn: RoomConnection,
     seedOverride?: number,
     initialWave?: number,
+    fastSupplyDrop = false,
   ): void {
     const context = this.getPlayerRoom(conn);
     if (!context) return;
@@ -403,6 +407,7 @@ export class RoomManager {
       mode: room.settings.mode,
       difficulty: room.settings.difficulty,
       initialWave,
+      supplyDropIntervalSec: fastSupplyDrop ? 4 : undefined,
       onUpgradeOffer: (playerId, offer) => {
         const target = room.players.find((p) => p.id === playerId);
         if (target) {

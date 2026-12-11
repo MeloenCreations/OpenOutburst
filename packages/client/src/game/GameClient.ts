@@ -3,6 +3,8 @@ import {
   FIXED_DT,
   PLAYER_DASH_COOLDOWN_SEC,
   PLAYER_DASH_DURATION_SEC,
+  STARTER_WEAPONS,
+  SUPPLY_DROP_TELEGRAPH_SEC,
   WORLD_SIZE,
   clamp,
   getWeaponProfile,
@@ -10,6 +12,7 @@ import {
   stepPlayerMovement,
   type DamageEventStyle,
   type Difficulty,
+  type EvolvedWeaponId,
   type GameMode,
   type InputMessage,
   type MapHazard,
@@ -94,6 +97,7 @@ export class GameClient {
   private latencyMs = 0;
   private hasAuthoritativeSpawn = false;
   private latestLocalSnapshot: SnapshotPlayer | null = null;
+  private lastLocalEvolvedWeaponId: EvolvedWeaponId | null = null;
   private latestWave: WaveState | null = null;
   private minimapTimerSec = 0;
 
@@ -142,8 +146,7 @@ export class GameClient {
 
     this.hasAuthoritativeSpawn = false;
     this.latestLocalSnapshot = null;
-    this.latestWave = null;
-    this.minimapTimerSec = 0;
+    this.lastLocalEvolvedWeaponId = null;
     this.latestWave = null;
     this.minimapTimerSec = 0.05;
     this.predictedState = this.createEmptyMoveState();
@@ -200,6 +203,7 @@ export class GameClient {
     this.hasPendingUpgradeOffer = false;
     this.hasAuthoritativeSpawn = false;
     this.latestLocalSnapshot = null;
+    this.lastLocalEvolvedWeaponId = null;
     this.latestWave = null;
     this.minimapTimerSec = 0;
     this.pendingInputs = [];
@@ -245,6 +249,13 @@ export class GameClient {
     }
 
     if (authPlayer) {
+      const nextEvolved = authPlayer.evolvedWeaponId ?? null;
+      if (nextEvolved !== null && nextEvolved !== this.lastLocalEvolvedWeaponId) {
+        const evoName = STARTER_WEAPONS[authPlayer.weaponId].evolution.name;
+        this.hud.showEventBanner(`WEAPON EVOLVED // ${evoName.toUpperCase()}`, 'gold');
+      }
+      this.lastLocalEvolvedWeaponId = nextEvolved;
+
       this.latestLocalSnapshot = authPlayer;
       this.hud.update(authPlayer, {
         playerCount: snapshot.players.length,
@@ -265,6 +276,27 @@ export class GameClient {
         this.renderer.addTelegraph(ev);
       } else if (ev.kind === 'pulseNova') {
         this.renderer.spawnPulseNova(ev.x, ev.y, ev.radius, ev.color);
+      } else if (ev.kind === 'chainLightning') {
+        this.renderer.spawnChainLightning(ev.points);
+      } else if (ev.kind === 'supplyDrop') {
+        if (ev.phase === 'announced') {
+          const incomingDrop = snapshot.supplyDrops.find((d) => d.state === 'incoming');
+          const sec = incomingDrop
+            ? Math.max(1, Math.ceil(incomingDrop.countdownSec))
+            : SUPPLY_DROP_TELEGRAPH_SEC;
+          this.hud.showEventBanner(`SUPPLY DROP INCOMING (${sec}s)`, 'amber');
+        } else if (ev.phase === 'landed') {
+          this.hud.showEventBanner('SUPPLY DROP LANDED — CAPTURE ZONE ACTIVE', 'cyan');
+        } else if (ev.phase === 'claimed') {
+          const claimer = ev.claimedBy
+            ? snapshot.players.find((p) => p.id === ev.claimedBy)
+            : undefined;
+          const label = claimer
+            ? `SUPPLY DROP CLAIMED — ${claimer.nickname.toUpperCase()}`
+            : 'SUPPLY DROP CLAIMED';
+          this.hud.showEventBanner(label, 'gold');
+          this.renderer.spawnSupplyDropClaimBurst(ev.x, ev.y);
+        }
       } else if (ev.kind === 'levelUp') {
         const target =
           ev.playerId === this.localPlayerId
@@ -379,6 +411,7 @@ export class GameClient {
           bullets: [],
           xpOrbs: [],
           tempHazards: [],
+          supplyDrops: [],
           mouseWorld: null,
           showReticle: false,
         },
@@ -445,11 +478,12 @@ export class GameClient {
     const latestEntry = this.snapshotBuffer[this.snapshotBuffer.length - 1];
     const xpOrbs = latestEntry?.snapshot.xpOrbs ?? [];
     const tempHazards = latestEntry?.snapshot.tempHazards ?? [];
+    const supplyDrops = latestEntry?.snapshot.supplyDrops ?? [];
 
     this.minimapTimerSec += safeDt;
     if (this.minimapTimerSec >= 0.05) {
       this.minimapTimerSec = 0;
-      this.hud.updateMinimap(renderPlayers, renderZombies, this.localPlayerId);
+      this.hud.updateMinimap(renderPlayers, renderZombies, this.localPlayerId, supplyDrops);
     }
 
     let cameraTarget: Vec2 | null = null;
@@ -473,6 +507,7 @@ export class GameClient {
         bullets: renderBullets,
         xpOrbs,
         tempHazards,
+        supplyDrops,
         cameraTarget,
         mouseWorld: this.lastWorldMouse,
         showReticle:
@@ -605,6 +640,7 @@ export class GameClient {
         shield: local.shield,
         lifeState: local.lifeState,
         weaponId: local.weaponId,
+        evolvedWeaponId: local.evolvedWeaponId,
         dashing:
           local.lifeState === 'alive' &&
           (this.predictedState.dashTimeRemainingSec > 0 || local.dashing),
@@ -653,6 +689,7 @@ export class GameClient {
           shield: p1.shield,
           lifeState: p1.lifeState,
           weaponId: p1.weaponId,
+          evolvedWeaponId: p1.evolvedWeaponId,
           dashing: p1.dashing,
           isLocal: false,
           isEnemy: this.mode === 'br',
@@ -680,6 +717,7 @@ export class GameClient {
           shield: p.shield,
           lifeState: p.lifeState,
           weaponId: p.weaponId,
+          evolvedWeaponId: p.evolvedWeaponId,
           dashing: p.dashing,
           isLocal: false,
           isEnemy: this.mode === 'br',

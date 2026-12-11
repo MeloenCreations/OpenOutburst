@@ -2,7 +2,9 @@ import {
   BOSS_DEFS,
   DIFFICULTY_PRESETS,
   MAX_PLAYERS_PER_ROOM,
+  MODIFIER_UPGRADE_IDS,
   STARTER_WEAPONS,
+  UPGRADE_DEFS,
   isBossArchetype,
 } from '@openoutburst/shared';
 import type {
@@ -11,6 +13,7 @@ import type {
   MatchOverMessage,
   ScoreState,
   SnapshotPlayer,
+  SnapshotSupplyDrop,
   UpgradeOfferMessage,
   WaveState,
 } from '@openoutburst/shared';
@@ -80,6 +83,8 @@ export class HudUI {
 
   // Top-center refs
   private graceBanner!: HTMLElement;
+  private eventBannerEl!: HTMLElement;
+  private eventBannerTimer: number | null = null;
   private coopPill!: HTMLElement;
   private wavePrimaryEl!: HTMLElement;
   private waveStatusEl!: HTMLElement;
@@ -101,6 +106,8 @@ export class HudUI {
   private statusBannerEl!: HTMLElement;
 
   // Bottom-left refs
+  private buildBarEl!: HTMLElement;
+  private lastBuildKey = '';
   private weaponSwatch!: HTMLElement;
   private weaponNameEl!: HTMLElement;
   private weaponLvEl!: HTMLElement;
@@ -138,9 +145,12 @@ export class HudUI {
 
     this.setHost(meta.isHost);
     this.graceBanner.classList.add('is-hidden');
+    this.clearEventBanner();
     this.coopPill.classList.add('is-hidden');
     this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
+    this.lastBuildKey = '';
+    this.buildBarEl.replaceChildren();
     this.hideUpgradeOffer();
     this.hideMatchOver();
     this.hudEl.classList.remove('is-hidden');
@@ -149,11 +159,27 @@ export class HudUI {
   hide(): void {
     this.hudEl.classList.add('is-hidden');
     this.graceBanner.classList.add('is-hidden');
+    this.clearEventBanner();
     this.coopPill.classList.add('is-hidden');
     this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
+    this.lastBuildKey = '';
+    this.buildBarEl.replaceChildren();
     this.hideUpgradeOffer();
     this.hideMatchOver();
+  }
+
+  showEventBanner(text: string, tone: 'amber' | 'cyan' | 'gold'): void {
+    if (this.eventBannerTimer !== null) {
+      window.clearTimeout(this.eventBannerTimer);
+      this.eventBannerTimer = null;
+    }
+    this.eventBannerEl.textContent = text;
+    this.eventBannerEl.className = `hud-event-banner tone-${tone}`;
+    this.eventBannerTimer = window.setTimeout(() => {
+      this.eventBannerEl.classList.add('is-hidden');
+      this.eventBannerTimer = null;
+    }, 3500);
   }
 
   loadMinimap(map: MinimapMapData): void {
@@ -164,8 +190,9 @@ export class HudUI {
     players: readonly MinimapPlayer[],
     zombies: readonly MinimapZombie[],
     localPlayerId: string,
+    supplyDrops?: readonly SnapshotSupplyDrop[],
   ): void {
-    this.minimap.render({ players, zombies, localPlayerId });
+    this.minimap.render({ players, zombies, localPlayerId, supplyDrops });
   }
 
   setHost(isHost: boolean): void {
@@ -334,6 +361,9 @@ export class HudUI {
     const xpRatio = Math.max(0, Math.min(1, curXp / xpToNext));
     this.xpFillEl.style.width = `${(xpRatio * 100).toFixed(1)}%`;
     this.xpTextEl.textContent = `${curXp} / ${xpToNext} XP`;
+
+    // Compact Active Build HUD Bar
+    this.updateBuildBar(player);
   }
 
   showUpgradeOffer(offer: UpgradeOfferMessage): void {
@@ -394,6 +424,7 @@ export class HudUI {
 
   showMatchOver(msg: MatchOverMessage, isHost: boolean): void {
     this.isHost = isHost;
+    this.clearEventBanner();
     this.statusBannerEl.classList.add('is-hidden');
     this.hideUpgradeOffer();
     this.matchOverEl.replaceChildren();
@@ -684,9 +715,12 @@ export class HudUI {
     this.bossBarEl.appendChild(bossTrack);
 
     this.graceBanner = el('div', 'hud-grace-banner is-hidden', 'PVP GRACE PERIOD: 20s');
+    this.eventBannerEl = el('div', 'hud-event-banner is-hidden');
+    this.eventBannerEl.id = 'hud-event-banner';
     topCenter.appendChild(this.coopPill);
     topCenter.appendChild(this.bossBarEl);
     topCenter.appendChild(this.graceBanner);
+    topCenter.appendChild(this.eventBannerEl);
 
     // Top-right tactical minimap
     const minimapBox = el('div', 'hud-minimap');
@@ -702,8 +736,10 @@ export class HudUI {
     // Center-bottom status alert banner (Downed / Spectating)
     this.statusBannerEl = el('div', 'hud-status-banner is-hidden');
 
-    // Bottom-left vitals card
+    // Bottom-left vitals card + compact active build bar directly above it
     const bottomLeft = el('div', 'hud-bottom-left');
+    this.buildBarEl = el('div', 'hud-build-bar');
+    this.buildBarEl.id = 'hud-build-bar';
     const vitalsCard = el('div', 'hud-vitals-card');
 
     const vitalsTop = el('div', 'hud-vitals-top');
@@ -778,6 +814,7 @@ export class HudUI {
     vitalsCard.appendChild(hpMeter);
     vitalsCard.appendChild(dashMeter);
     vitalsCard.appendChild(xpMeter);
+    bottomLeft.appendChild(this.buildBarEl);
     bottomLeft.appendChild(vitalsCard);
 
     // Bottom-right controls legend
@@ -796,6 +833,77 @@ export class HudUI {
     this.hudEl.appendChild(this.statusBannerEl);
     this.hudEl.appendChild(bottomLeft);
     this.hudEl.appendChild(bottomRight);
+  }
+
+  private clearEventBanner(): void {
+    if (this.eventBannerTimer !== null) {
+      window.clearTimeout(this.eventBannerTimer);
+      this.eventBannerTimer = null;
+    }
+    this.eventBannerEl.className = 'hud-event-banner is-hidden';
+    this.eventBannerEl.textContent = '';
+  }
+
+  private updateBuildBar(player: SnapshotPlayer): void {
+    const subs = player.subWeapons.slice(0, 3);
+    const activeMods: Array<{ tag: string; count: number }> = [];
+    if (player.mods) {
+      for (const modId of MODIFIER_UPGRADE_IDS) {
+        const count = player.mods[modId] ?? 0;
+        if (count > 0) {
+          activeMods.push({ tag: UPGRADE_DEFS[modId].shortTag, count });
+        }
+      }
+    }
+
+    const subKey = subs.map((s) => `${s.id}:${s.level}`).join(',');
+    const modKey = activeMods.map((m) => `${m.tag}:${m.count}`).join(',');
+    const buildKey = `${player.weaponId}|${player.weaponLevel}|${player.evolvedWeaponId ?? ''}|${subKey}|${modKey}`;
+    if (buildKey === this.lastBuildKey) {
+      return;
+    }
+    this.lastBuildKey = buildKey;
+
+    const nodes: HTMLElement[] = [];
+    const weaponDef = STARTER_WEAPONS[player.weaponId];
+
+    // Primary weapon chip
+    const primaryChip = el(
+      'span',
+      `hud-build-chip is-primary${player.evolvedWeaponId ? ' is-evolved' : ''}`,
+    );
+    const swatch = el('span', 'hud-build-swatch');
+    const hex = player.evolvedWeaponId ? '#fbbf24' : toHexColor(weaponDef.base.color);
+    swatch.style.color = hex;
+    swatch.style.backgroundColor = hex;
+    primaryChip.appendChild(swatch);
+
+    if (player.evolvedWeaponId) {
+      primaryChip.appendChild(
+        el('span', 'hud-build-chip-text', `EVO // ${weaponDef.evolution.name}`),
+      );
+    } else {
+      primaryChip.appendChild(
+        el('span', 'hud-build-chip-text', `${weaponDef.name} LV ${player.weaponLevel}`),
+      );
+    }
+    nodes.push(primaryChip);
+
+    // Sub-weapon chips (up to 3 slots)
+    for (const sw of subs) {
+      const def = UPGRADE_DEFS[sw.id];
+      const toneClass = def.rarity === 'epic' ? 'is-sub-violet' : 'is-sub-cyan';
+      nodes.push(
+        el('span', `hud-build-chip ${toneClass}`, `${def.shortTag} Lv${sw.level}`),
+      );
+    }
+
+    // Modifier stack chips
+    for (const mod of activeMods) {
+      nodes.push(el('span', 'hud-build-chip is-mod', `${mod.tag} ×${mod.count}`));
+    }
+
+    this.buildBarEl.replaceChildren(...nodes);
   }
 
   private copyInviteUrl(inviteUrl: string): void {

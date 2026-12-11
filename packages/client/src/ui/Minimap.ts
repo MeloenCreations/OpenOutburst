@@ -5,6 +5,7 @@ import {
   type MapHazard,
   type MapObstacle,
   type PlayerLifeState,
+  type SnapshotSupplyDrop,
   type ZombieArchetype,
 } from '@openoutburst/shared';
 
@@ -35,6 +36,7 @@ export interface MinimapRenderState {
   players: readonly MinimapPlayer[];
   zombies: readonly MinimapZombie[];
   localPlayerId: string;
+  supplyDrops?: readonly SnapshotSupplyDrop[];
 }
 
 const MINIMAP_CSS_SIZE = 172;
@@ -265,6 +267,48 @@ export class Minimap {
       ctx.strokeStyle = '#f5d0fe';
       ctx.lineWidth = 1.2;
       ctx.stroke();
+    }
+
+    // Pass 3.5: Contested Supply Drops (pulsing amber/gold beacon rings + square crate icons)
+    if (state.supplyDrops) {
+      for (const drop of state.supplyDrops) {
+        if (drop.state === 'claimed') {
+          continue;
+        }
+        const sx = drop.x * scale;
+        const sy = drop.y * scale;
+        const pulse = 0.5 + 0.5 * Math.sin(nowSec * 6.0 + drop.id);
+        const ringR = (drop.state === 'incoming' ? 6.5 : 5.5) + pulse * 3.5;
+
+        ctx.beginPath();
+        ctx.arc(sx, sy, ringR, 0, Math.PI * 2);
+        ctx.fillStyle = drop.contested
+          ? toCssHex(COLORS.enemyPvpCrimson, 0.16 + 0.1 * pulse)
+          : toCssHex(COLORS.playerAmber, 0.14 + 0.1 * pulse);
+        ctx.fill();
+        ctx.strokeStyle = drop.contested
+          ? toCssHex(COLORS.enemyPvpCrimson, 0.9)
+          : toCssHex(COLORS.playerAmber, 0.72 + 0.28 * pulse);
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        const half = drop.state === 'landed' ? 3.2 : 2.5;
+        ctx.fillStyle =
+          drop.state === 'landed'
+            ? toCssHex(COLORS.playerAmber)
+            : toCssHex(COLORS.playerAmber, 0.72);
+        ctx.fillRect(sx - half, sy - half, half * 2, half * 2);
+        ctx.strokeStyle = '#0d1117';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx - half, sy - half, half * 2, half * 2);
+
+        if (drop.state === 'landed' && drop.capturingPlayerId) {
+          ctx.fillStyle = drop.contested
+            ? toCssHex(COLORS.enemyPvpCrimson)
+            : toCssHex(COLORS.playerCyan);
+          ctx.fillRect(sx - 1.2, sy - 1.2, 2.4, 2.4);
+        }
+      }
     }
 
     // Pass 4: Teammates (3.5px electric blue dots; pulsing red distress ring when downed)

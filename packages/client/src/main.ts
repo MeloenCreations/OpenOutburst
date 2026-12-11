@@ -85,10 +85,19 @@ async function bootstrap(): Promise<void> {
     },
     onStartMatch: () => {
       if (import.meta.env.DEV) {
-        const waveParam = new URLSearchParams(window.location.search).get('wave');
+        const params = new URLSearchParams(window.location.search);
+        const waveParam = params.get('wave');
         const parsedWave = waveParam ? Number.parseInt(waveParam, 10) : NaN;
-        if (Number.isFinite(parsedWave) && parsedWave >= 1) {
-          network.send({ type: 'start_match', wave: parsedWave } as ClientMessage);
+        const fastDrop = params.get('fastDrop') === '1';
+        if ((Number.isFinite(parsedWave) && parsedWave >= 1) || fastDrop) {
+          const payload: Record<string, unknown> = { type: 'start_match' };
+          if (Number.isFinite(parsedWave) && parsedWave >= 1) {
+            payload.wave = parsedWave;
+          }
+          if (fastDrop) {
+            payload.fastSupplyDrop = true;
+          }
+          network.send(payload as unknown as ClientMessage);
           return;
         }
       }

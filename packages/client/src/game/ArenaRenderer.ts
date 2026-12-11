@@ -8,6 +8,8 @@ import {
   PLAYER_VISUAL_RADIUS,
   SPATIAL_CELL_SIZE,
   STARTER_WEAPONS,
+  SUPPLY_DROP_CAPTURE_RADIUS,
+  SUPPLY_DROP_TELEGRAPH_SEC,
   WORLD_EDGE_PADDING,
   WORLD_SIZE,
   ZOMBIE_DEFS,
@@ -15,12 +17,15 @@ import {
   isBossArchetype,
   isZombieArchetype,
   type BossArchetype,
+  type EvolvedWeaponId,
+  type HazardKind,
   type MapHazard,
   type MapObstacle,
   type PlayerLifeState,
   type ProjectileFaction,
   type RectObstacle,
   type SimEvent,
+  type SnapshotSupplyDrop,
   type SnapshotXpOrb,
   type SubWeaponId,
   type Vec2,
@@ -39,6 +44,7 @@ export interface RenderPlayerState {
   shield: number;
   lifeState: PlayerLifeState;
   weaponId: WeaponId;
+  evolvedWeaponId?: EvolvedWeaponId;
   dashing: boolean;
   isLocal: boolean;
   isEnemy?: boolean;
@@ -85,6 +91,7 @@ export interface RenderFrameState {
   bullets: readonly RenderBulletState[];
   xpOrbs?: readonly SnapshotXpOrb[];
   tempHazards?: readonly MapHazard[];
+  supplyDrops?: readonly SnapshotSupplyDrop[];
   cameraTarget?: Vec2 | null;
   mouseWorld: Vec2 | null;
   showReticle: boolean;
@@ -109,6 +116,7 @@ interface PooledPlayerRig {
   hpBarFill: Graphics;
   shieldBarFill: Graphics;
   lastWeaponId: WeaponId | null;
+  lastEvolvedWeaponId: EvolvedWeaponId | null;
   lastBodyColor: number;
   lastIsLocal: boolean;
   lastNickname: string;
@@ -157,6 +165,28 @@ interface PooledTempHazard {
   glow: Graphics;
   core: Graphics;
   bubbles: Graphics;
+  lastKind: HazardKind | null;
+}
+
+interface PooledSupplyDrop {
+  container: Container;
+  beaconRing: Graphics;
+  countdownRing: Graphics;
+  crosshair: Graphics;
+  captureArc: Graphics;
+  crateGraphic: Graphics;
+  claimGlow: Graphics;
+  lastState: SnapshotSupplyDrop['state'] | null;
+  lastTone: 'amber' | 'cyan' | 'crimson' | null;
+  lastProgress: number;
+  claimAgeSec: number;
+}
+
+interface PooledChainLightning {
+  graphic: Graphics;
+  active: boolean;
+  ageSec: number;
+  lifetimeSec: number;
 }
 
 interface ActiveTelegraph {
@@ -244,6 +274,7 @@ export class ArenaRenderer {
   private readonly decalLayer = new Container();
   private readonly obstacleLayer = new Container();
   private readonly telegraphLayer = new Container();
+  private readonly supplyDropLayer = new Container();
   private readonly xpLayer = new Container();
   private readonly afterimageLayer = new Container();
   private readonly entityLayer = new Container();
@@ -269,6 +300,7 @@ export class ArenaRenderer {
   private readonly bulletPool: PooledBullet[] = [];
   private readonly xpOrbPool: PooledXpOrb[] = [];
   private readonly tempHazardPool: PooledTempHazard[] = [];
+  private readonly supplyDropPool: PooledSupplyDrop[] = [];
   private readonly telegraphPool: Graphics[] = [];
   private readonly activeTelegraphs: ActiveTelegraph[] = [];
 
@@ -276,6 +308,7 @@ export class ArenaRenderer {
   private readonly muzzleFlashPool: PooledMuzzleFlash[] = [];
   private readonly sparkPool: PooledSpark[] = [];
   private readonly shockwavePool: PooledShockwave[] = [];
+  private readonly chainLightningPool: PooledChainLightning[] = [];
 
   private readonly reticle = new Graphics();
   private tickCallback: ((dt: number) => void) | null = null;
@@ -306,6 +339,7 @@ export class ArenaRenderer {
       this.decalLayer,
       this.obstacleLayer,
       this.telegraphLayer,
+      this.supplyDropLayer,
       this.xpLayer,
       this.afterimageLayer,
       this.entityLayer,
@@ -382,6 +416,14 @@ export class ArenaRenderer {
       hazard.container.visible = false;
     }
 
+    for (const drop of this.supplyDropPool) {
+      drop.container.visible = false;
+      drop.lastState = null;
+      drop.lastTone = null;
+      drop.lastProgress = -1;
+      drop.claimAgeSec = 0;
+    }
+
     this.activeTelegraphs.length = 0;
     for (const tg of this.telegraphPool) {
       tg.visible = false;
@@ -405,6 +447,11 @@ export class ArenaRenderer {
     for (const wave of this.shockwavePool) {
       wave.active = false;
       wave.graphic.visible = false;
+    }
+
+    for (const bolt of this.chainLightningPool) {
+      bolt.active = false;
+      bolt.graphic.visible = false;
     }
 
     this.reticle.visible = false;
@@ -466,6 +513,7 @@ export class ArenaRenderer {
 
     this.syncTempHazards(state.tempHazards ?? []);
     this.stepAndDrawTelegraphs(safeDt);
+    this.syncSupplyDrops(state.supplyDrops ?? [], safeDt);
     this.syncXpOrbs(state.xpOrbs ?? []);
     this.syncZombies(state.zombies);
     this.syncPlayers(state.players, safeDt);
@@ -664,6 +712,112 @@ export class ArenaRenderer {
     }
   }
 
+  public spawnChainLightning(points: ReadonlyArray<{ x: number; y: number }>): void {
+    if (points.length < 2) {
+      return;
+    }
+
+    const bolt = this.acquireChainLightning();
+    const g = bolt.graphic;
+    g.clear();
+
+    const jaggedPts: number[] = [];
+    const first = points[0];
+    if (!first) {
+      return;
+    }
+    jaggedPts.push(first.x, first.y);
+
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i];
+      const b = points[i + 1];
+      if (!a || !b) {
+        continue;
+      }
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) {
+        jaggedPts.push(b.x, b.y);
+        continue;
+      }
+
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const subSegs = clamp(Math.round(dist / 36), 2, 5);
+      const maxJitter = clamp(dist * 0.09, 5, 14);
+
+      for (let s = 1; s < subSegs; s++) {
+        const t = s / subSegs;
+        const offset = (Math.random() - 0.5) * 2 * maxJitter;
+        jaggedPts.push(a.x + dx * t + nx * offset, a.y + dy * t + ny * offset);
+      }
+      jaggedPts.push(b.x, b.y);
+    }
+
+    if (jaggedPts.length < 4) {
+      return;
+    }
+
+    this.tracePolyline(g, jaggedPts);
+    g.stroke({ color: COLORS.playerElectric, width: 10, alpha: 0.34 });
+
+    this.tracePolyline(g, jaggedPts);
+    g.stroke({ color: 0x38bdf8, width: 4.5, alpha: 0.88 });
+
+    this.tracePolyline(g, jaggedPts);
+    g.stroke({ color: 0xffffff, width: 2, alpha: 0.98 });
+
+    for (const pt of points) {
+      g.circle(pt.x, pt.y, 7).fill({ color: COLORS.playerElectric, alpha: 0.45 });
+      g.circle(pt.x, pt.y, 3).fill({ color: 0xffffff, alpha: 0.96 });
+    }
+
+    bolt.active = true;
+    bolt.ageSec = 0;
+    bolt.lifetimeSec = 0.28;
+    g.visible = true;
+    g.alpha = 1;
+  }
+
+  public spawnSupplyDropClaimBurst(x: number, y: number): void {
+    const ring = this.acquireShockwave();
+    if (ring) {
+      ring.active = true;
+      ring.ageSec = 0;
+      ring.lifetimeSec = 0.42;
+      ring.targetScale = (SUPPLY_DROP_CAPTURE_RADIUS * 1.15) / SHOCKWAVE_BASE_RADIUS;
+      ring.graphic.visible = true;
+      ring.graphic.position.set(x, y);
+      ring.graphic.tint = COLORS.playerAmber;
+      ring.graphic.alpha = 0.96;
+      ring.graphic.scale.set(ring.targetScale * 0.24);
+    }
+
+    const sparkCount = 18;
+    for (let i = 0; i < sparkCount; i++) {
+      const spark = this.acquireSpark();
+      if (!spark) {
+        break;
+      }
+      const angle = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.25;
+      const speed = 160 + Math.random() * 200;
+      spark.active = true;
+      spark.x = x;
+      spark.y = y;
+      spark.vx = Math.cos(angle) * speed;
+      spark.vy = Math.sin(angle) * speed;
+      spark.ageSec = 0;
+      spark.lifetimeSec = 0.26 + Math.random() * 0.14;
+      spark.graphic.visible = true;
+      spark.graphic.position.set(x, y);
+      spark.graphic.rotation = angle;
+      spark.graphic.tint = i % 2 === 0 ? COLORS.playerAmber : 0xfef08a;
+      spark.graphic.alpha = 1;
+      spark.graphic.scale.set(1.1 + Math.random() * 0.6);
+    }
+  }
+
   public screenToWorld(clientX: number, clientY: number): Vec2 {
     if (!this.app) {
       return { x: this.camX, y: this.camY };
@@ -811,18 +965,174 @@ export class ArenaRenderer {
       }
       idx++;
 
+      if (pooled.lastKind !== h.kind) {
+        this.redrawTempHazardGeometry(pooled, h.kind);
+        pooled.lastKind = h.kind;
+      }
+
       const pulse = 1 + 0.045 * Math.sin(this.animTimeSec * 5.5 + h.id * 1.1);
       const baseScale = Math.max(0.2, h.r / TEMP_HAZARD_BASE_RADIUS);
       pooled.container.visible = true;
       pooled.container.position.set(h.x, h.y);
       pooled.container.scale.set(baseScale * pulse);
-      pooled.glow.alpha = 0.68 + 0.32 * Math.sin(this.animTimeSec * 6.2 + h.id);
+
+      if (h.kind === 'burn_pool') {
+        pooled.glow.alpha = 0.72 + 0.28 * Math.sin(this.animTimeSec * 9.5 + h.id);
+        pooled.bubbles.alpha = 0.65 + 0.35 * Math.sin(this.animTimeSec * 14 + h.id * 1.7);
+        pooled.bubbles.rotation = this.animTimeSec * 0.45 + h.id;
+      } else {
+        pooled.glow.alpha = 0.68 + 0.32 * Math.sin(this.animTimeSec * 6.2 + h.id);
+        pooled.bubbles.alpha = 1;
+        pooled.bubbles.rotation = 0;
+      }
     }
 
     for (let i = idx; i < this.tempHazardPool.length; i++) {
       const pooled = this.tempHazardPool[i];
       if (pooled && pooled.container.visible) {
         pooled.container.visible = false;
+      }
+    }
+  }
+
+  public syncSupplyDrops(drops: readonly SnapshotSupplyDrop[], dt = 0): void {
+    let idx = 0;
+    for (const drop of drops) {
+      let pooled = this.supplyDropPool[idx];
+      if (!pooled) {
+        pooled = this.createPooledSupplyDrop();
+        this.supplyDropPool.push(pooled);
+      }
+      idx++;
+
+      pooled.container.visible = true;
+      pooled.container.position.set(drop.x, drop.y);
+
+      if (drop.state === 'incoming') {
+        pooled.claimAgeSec = 0;
+        const pulse = 0.5 + 0.5 * Math.sin(this.animTimeSec * 7 + drop.id);
+        if (pooled.lastState !== 'incoming' || pooled.lastTone !== 'amber') {
+          pooled.beaconRing.clear();
+          pooled.beaconRing
+            .circle(0, 0, SUPPLY_DROP_CAPTURE_RADIUS)
+            .fill({ color: COLORS.playerAmber, alpha: 0.08 })
+            .stroke({ color: COLORS.playerAmber, width: 2.5, alpha: 0.92 })
+            .circle(0, 0, SUPPLY_DROP_CAPTURE_RADIUS * 0.72)
+            .stroke({ color: 0xfef08a, width: 1.4, alpha: 0.48 });
+          pooled.lastState = 'incoming';
+          pooled.lastTone = 'amber';
+          pooled.lastProgress = -1;
+        }
+
+        pooled.beaconRing.visible = true;
+        pooled.beaconRing.alpha = 0.65 + 0.35 * pulse;
+        pooled.beaconRing.scale.set(1 + 0.025 * pulse);
+
+        pooled.crosshair.visible = true;
+        pooled.crosshair.rotation = this.animTimeSec * 1.45;
+
+        const ratio = clamp(drop.countdownSec / Math.max(0.1, SUPPLY_DROP_TELEGRAPH_SEC), 0, 1);
+        const shrunkR = Math.max(6, SUPPLY_DROP_CAPTURE_RADIUS * ratio);
+        pooled.countdownRing.visible = true;
+        pooled.countdownRing.clear();
+        pooled.countdownRing
+          .circle(0, 0, shrunkR)
+          .stroke({ color: 0xfef08a, width: 2.4, alpha: 0.92 });
+
+        pooled.captureArc.visible = false;
+        pooled.crateGraphic.visible = false;
+        pooled.claimGlow.visible = false;
+      } else if (drop.state === 'landed') {
+        pooled.claimAgeSec = 0;
+        const tone: 'amber' | 'cyan' | 'crimson' = drop.contested
+          ? 'crimson'
+          : drop.capturingPlayerId
+            ? 'cyan'
+            : 'amber';
+
+        if (pooled.lastState !== 'landed' || pooled.lastTone !== tone) {
+          const ringColor =
+            tone === 'crimson'
+              ? COLORS.enemyPvpCrimson
+              : tone === 'cyan'
+                ? COLORS.playerCyan
+                : COLORS.playerAmber;
+          pooled.beaconRing.clear();
+          pooled.beaconRing
+            .circle(0, 0, SUPPLY_DROP_CAPTURE_RADIUS)
+            .fill({ color: ringColor, alpha: tone === 'crimson' ? 0.14 : 0.08 })
+            .stroke({ color: ringColor, width: 2.6, alpha: 0.88 });
+          pooled.lastState = 'landed';
+          pooled.lastTone = tone;
+          pooled.lastProgress = -1;
+        }
+
+        pooled.beaconRing.visible = true;
+        if (tone === 'crimson') {
+          const contestedPulse = 0.5 + 0.5 * Math.sin(this.animTimeSec * 12);
+          pooled.beaconRing.alpha = 0.6 + 0.4 * contestedPulse;
+          pooled.beaconRing.scale.set(1 + 0.03 * contestedPulse);
+        } else {
+          pooled.beaconRing.alpha = 0.85 + 0.15 * Math.sin(this.animTimeSec * 5);
+          pooled.beaconRing.scale.set(1);
+        }
+
+        pooled.crosshair.visible = false;
+        pooled.countdownRing.visible = false;
+        pooled.claimGlow.visible = false;
+        pooled.crateGraphic.visible = true;
+
+        const progress = clamp(drop.captureProgress, 0, 1);
+        if (progress > 0.005) {
+          pooled.captureArc.visible = true;
+          if (Math.abs(progress - pooled.lastProgress) > 0.004) {
+            const arcR = SUPPLY_DROP_CAPTURE_RADIUS;
+            const startAng = -Math.PI * 0.5;
+            const endAng = startAng + Math.PI * 2 * progress;
+            const arcColor = drop.contested ? COLORS.enemyPvpCrimson : COLORS.playerCyan;
+            pooled.captureArc.clear();
+            pooled.captureArc
+              .moveTo(Math.cos(startAng) * arcR, Math.sin(startAng) * arcR)
+              .arc(0, 0, arcR, startAng, endAng)
+              .stroke({ color: arcColor, width: 5.5, alpha: 0.98 });
+            pooled.lastProgress = progress;
+          }
+        } else {
+          pooled.captureArc.visible = false;
+          pooled.lastProgress = -1;
+        }
+      } else {
+        if (pooled.lastState !== 'claimed') {
+          pooled.claimAgeSec = 0;
+          pooled.lastState = 'claimed';
+          pooled.lastTone = 'amber';
+          pooled.lastProgress = -1;
+        }
+        pooled.claimAgeSec += dt;
+        const fadeT = clamp(1 - pooled.claimAgeSec / 0.5, 0, 1);
+        pooled.beaconRing.visible = false;
+        pooled.countdownRing.visible = false;
+        pooled.crosshair.visible = false;
+        pooled.captureArc.visible = false;
+        pooled.crateGraphic.visible = false;
+        if (fadeT > 0) {
+          pooled.claimGlow.visible = true;
+          pooled.claimGlow.alpha = fadeT;
+          pooled.claimGlow.scale.set(0.75 + (1 - fadeT) * 0.75);
+        } else {
+          pooled.claimGlow.visible = false;
+        }
+      }
+    }
+
+    for (let i = idx; i < this.supplyDropPool.length; i++) {
+      const pooled = this.supplyDropPool[i];
+      if (pooled && pooled.container.visible) {
+        pooled.container.visible = false;
+        pooled.lastState = null;
+        pooled.lastTone = null;
+        pooled.lastProgress = -1;
+        pooled.claimAgeSec = 0;
       }
     }
   }
@@ -1198,14 +1508,23 @@ export class ArenaRenderer {
 
       const weaponColor = STARTER_WEAPONS[player.weaponId].base.color;
       const bodyColor = player.isEnemy ? COLORS.enemyPvpCrimson : weaponColor;
+      const evolvedId = player.evolvedWeaponId ?? null;
 
       if (
         rig.lastWeaponId !== player.weaponId ||
+        rig.lastEvolvedWeaponId !== evolvedId ||
         rig.lastBodyColor !== bodyColor ||
         rig.lastIsLocal !== player.isLocal
       ) {
-        this.redrawPlayerRigGeometry(rig, player.weaponId, bodyColor, player.isLocal);
+        this.redrawPlayerRigGeometry(
+          rig,
+          player.weaponId,
+          evolvedId,
+          bodyColor,
+          player.isLocal,
+        );
         rig.lastWeaponId = player.weaponId;
+        rig.lastEvolvedWeaponId = evolvedId;
         rig.lastBodyColor = bodyColor;
         rig.lastIsLocal = player.isLocal;
       }
@@ -1454,6 +1773,21 @@ export class ArenaRenderer {
       wave.graphic.scale.set(wave.targetScale * (0.22 + 0.78 * eased));
       wave.graphic.alpha = (1 - p) * 0.92;
     }
+
+    for (const bolt of this.chainLightningPool) {
+      if (!bolt.active) {
+        continue;
+      }
+      bolt.ageSec += dt;
+      if (bolt.ageSec >= bolt.lifetimeSec) {
+        bolt.active = false;
+        bolt.graphic.visible = false;
+        continue;
+      }
+      const t = 1 - bolt.ageSec / bolt.lifetimeSec;
+      const flicker = 0.82 + 0.18 * Math.sin(this.animTimeSec * 48 + bolt.ageSec * 30);
+      bolt.graphic.alpha = t * flicker;
+    }
   }
 
   private spawnAfterimage(x: number, y: number, color: number): void {
@@ -1483,6 +1817,10 @@ export class ArenaRenderer {
 
     for (let i = 0; i < 16; i++) {
       this.tempHazardPool.push(this.createPooledTempHazard());
+    }
+
+    for (let i = 0; i < 4; i++) {
+      this.supplyDropPool.push(this.createPooledSupplyDrop());
     }
 
     for (let i = 0; i < 16; i++) {
@@ -1562,6 +1900,19 @@ export class ArenaRenderer {
         targetScale: 1,
       });
     }
+
+    for (let i = 0; i < 24; i++) {
+      const g = new Graphics();
+      g.blendMode = 'add';
+      g.visible = false;
+      this.fxLayer.addChild(g);
+      this.chainLightningPool.push({
+        graphic: g,
+        active: false,
+        ageSec: 0,
+        lifetimeSec: 0.28,
+      });
+    }
   }
 
   private createPooledXpOrb(): PooledXpOrb {
@@ -1592,29 +1943,140 @@ export class ArenaRenderer {
     container.visible = false;
 
     const glow = new Graphics();
-    glow.circle(0, 0, TEMP_HAZARD_BASE_RADIUS * 1.2).fill({
-      color: COLORS.hazardToxic,
-      alpha: 0.2,
-    });
     glow.blendMode = 'add';
-
     const core = new Graphics();
-    core
-      .circle(0, 0, TEMP_HAZARD_BASE_RADIUS)
-      .fill({ color: COLORS.hazardToxic, alpha: 0.34 })
-      .stroke({ color: COLORS.zombieAcidLime, width: 2.5, alpha: 0.85 });
-
     const bubbles = new Graphics();
-    bubbles
-      .circle(-TEMP_HAZARD_BASE_RADIUS * 0.3, -TEMP_HAZARD_BASE_RADIUS * 0.22, 8)
-      .circle(TEMP_HAZARD_BASE_RADIUS * 0.26, TEMP_HAZARD_BASE_RADIUS * 0.16, 6)
-      .circle(TEMP_HAZARD_BASE_RADIUS * 0.08, -TEMP_HAZARD_BASE_RADIUS * 0.36, 4.5)
-      .fill({ color: 0x86efac, alpha: 0.55 });
 
     container.addChild(glow, core, bubbles);
     this.tempHazardLayer.addChild(container);
 
-    return { container, glow, core, bubbles };
+    return { container, glow, core, bubbles, lastKind: null };
+  }
+
+  private redrawTempHazardGeometry(pooled: PooledTempHazard, kind: HazardKind): void {
+    pooled.glow.clear();
+    pooled.core.clear();
+    pooled.bubbles.clear();
+
+    if (kind === 'burn_pool') {
+      pooled.glow.circle(0, 0, TEMP_HAZARD_BASE_RADIUS * 1.24).fill({
+        color: 0xf97316,
+        alpha: 0.28,
+      });
+
+      pooled.core
+        .circle(0, 0, TEMP_HAZARD_BASE_RADIUS)
+        .fill({ color: 0xf97316, alpha: 0.36 })
+        .stroke({ color: 0xfbbf24, width: 2.8, alpha: 0.92 })
+        .circle(0, 0, TEMP_HAZARD_BASE_RADIUS * 0.62)
+        .fill({ color: 0xfbbf24, alpha: 0.16 });
+
+      pooled.bubbles
+        .circle(-TEMP_HAZARD_BASE_RADIUS * 0.32, -TEMP_HAZARD_BASE_RADIUS * 0.2, 7)
+        .circle(TEMP_HAZARD_BASE_RADIUS * 0.28, TEMP_HAZARD_BASE_RADIUS * 0.18, 5.5)
+        .circle(TEMP_HAZARD_BASE_RADIUS * 0.06, -TEMP_HAZARD_BASE_RADIUS * 0.38, 4)
+        .circle(-TEMP_HAZARD_BASE_RADIUS * 0.12, TEMP_HAZARD_BASE_RADIUS * 0.34, 4.5)
+        .fill({ color: 0xfbbf24, alpha: 0.72 })
+        .circle(-TEMP_HAZARD_BASE_RADIUS * 0.32, -TEMP_HAZARD_BASE_RADIUS * 0.2, 3.2)
+        .circle(TEMP_HAZARD_BASE_RADIUS * 0.28, TEMP_HAZARD_BASE_RADIUS * 0.18, 2.5)
+        .circle(TEMP_HAZARD_BASE_RADIUS * 0.06, -TEMP_HAZARD_BASE_RADIUS * 0.38, 2)
+        .fill({ color: 0xfef08a, alpha: 0.95 });
+      pooled.bubbles.blendMode = 'add';
+      return;
+    }
+
+    pooled.glow.circle(0, 0, TEMP_HAZARD_BASE_RADIUS * 1.2).fill({
+      color: COLORS.hazardToxic,
+      alpha: 0.2,
+    });
+
+    pooled.core
+      .circle(0, 0, TEMP_HAZARD_BASE_RADIUS)
+      .fill({ color: COLORS.hazardToxic, alpha: 0.34 })
+      .stroke({ color: COLORS.zombieAcidLime, width: 2.5, alpha: 0.85 });
+
+    pooled.bubbles
+      .circle(-TEMP_HAZARD_BASE_RADIUS * 0.3, -TEMP_HAZARD_BASE_RADIUS * 0.22, 8)
+      .circle(TEMP_HAZARD_BASE_RADIUS * 0.26, TEMP_HAZARD_BASE_RADIUS * 0.16, 6)
+      .circle(TEMP_HAZARD_BASE_RADIUS * 0.08, -TEMP_HAZARD_BASE_RADIUS * 0.36, 4.5)
+      .fill({ color: 0x86efac, alpha: 0.55 });
+    pooled.bubbles.blendMode = 'normal';
+  }
+
+  private createPooledSupplyDrop(): PooledSupplyDrop {
+    const container = new Container();
+    container.visible = false;
+
+    const beaconRing = new Graphics();
+    const countdownRing = new Graphics();
+
+    const crosshair = new Graphics();
+    crosshair
+      .circle(0, 0, 10)
+      .stroke({ color: COLORS.playerAmber, width: 2, alpha: 0.92 })
+      .moveTo(-36, 0)
+      .lineTo(-14, 0)
+      .moveTo(14, 0)
+      .lineTo(36, 0)
+      .moveTo(0, -36)
+      .lineTo(0, -14)
+      .moveTo(0, 14)
+      .lineTo(0, 36)
+      .stroke({ color: 0xfef08a, width: 2.2, alpha: 0.92 });
+    crosshair.visible = false;
+
+    const captureArc = new Graphics();
+    captureArc.visible = false;
+
+    const crateGraphic = new Graphics();
+    crateGraphic
+      .roundRect(-15, -13, 34, 30, 5)
+      .fill({ color: 0x04060a, alpha: 0.55 })
+      .circle(0, 0, 26)
+      .fill({ color: COLORS.playerAmber, alpha: 0.16 })
+      .roundRect(-16, -16, 32, 32, 5)
+      .fill({ color: 0x162032 })
+      .stroke({ color: COLORS.playerAmber, width: 2.5, alpha: 0.96 })
+      .roundRect(-9, -9, 18, 18, 3)
+      .fill({ color: 0x0f172a })
+      .stroke({ color: COLORS.playerCyan, width: 1.6, alpha: 0.92 })
+      .circle(0, 0, 4.5)
+      .fill({ color: COLORS.playerCyan, alpha: 0.96 })
+      .circle(0, 0, 2)
+      .fill({ color: 0xffffff, alpha: 0.98 });
+    crateGraphic.visible = false;
+
+    const claimGlow = new Graphics();
+    claimGlow
+      .circle(0, 0, SUPPLY_DROP_CAPTURE_RADIUS)
+      .fill({ color: COLORS.playerAmber, alpha: 0.24 })
+      .stroke({ color: 0xfef08a, width: 3.5, alpha: 0.95 });
+    claimGlow.blendMode = 'add';
+    claimGlow.visible = false;
+
+    container.addChild(
+      beaconRing,
+      countdownRing,
+      crosshair,
+      captureArc,
+      crateGraphic,
+      claimGlow,
+    );
+    this.supplyDropLayer.addChild(container);
+
+    return {
+      container,
+      beaconRing,
+      countdownRing,
+      crosshair,
+      captureArc,
+      crateGraphic,
+      claimGlow,
+      lastState: null,
+      lastTone: null,
+      lastProgress: -1,
+      claimAgeSec: 0,
+    };
   }
 
   private createPooledBullet(): PooledBullet {
@@ -2268,6 +2730,7 @@ export class ArenaRenderer {
       hpBarFill,
       shieldBarFill,
       lastWeaponId: null,
+      lastEvolvedWeaponId: null,
       lastBodyColor: -1,
       lastIsLocal: false,
       lastNickname: '',
@@ -2362,6 +2825,7 @@ export class ArenaRenderer {
   private redrawPlayerRigGeometry(
     rig: PooledPlayerRig,
     weaponId: WeaponId,
+    evolvedWeaponId: EvolvedWeaponId | null,
     bodyColor: number,
     isLocal: boolean,
   ): void {
@@ -2377,11 +2841,87 @@ export class ArenaRenderer {
       .arc(0, 0, visorR, -0.65, 0.65)
       .stroke({ color: 0xe2e8f0, width: 3, alpha: 0.9 });
 
+    if (evolvedWeaponId !== null) {
+      const crestR = PLAYER_VISUAL_RADIUS + 3.2;
+      rig.bodyGraphic
+        .circle(0, 0, PLAYER_VISUAL_RADIUS + 1.8)
+        .stroke({ color: COLORS.playerAmber, width: 1.2, alpha: 0.42 })
+        .moveTo(Math.cos(Math.PI * 0.36) * crestR, Math.sin(Math.PI * 0.36) * crestR)
+        .arc(0, 0, crestR, Math.PI * 0.36, Math.PI * 0.85)
+        .moveTo(Math.cos(-Math.PI * 0.85) * crestR, Math.sin(-Math.PI * 0.85) * crestR)
+        .arc(0, 0, crestR, -Math.PI * 0.85, -Math.PI * 0.36)
+        .stroke({ color: COLORS.playerAmber, width: 2, alpha: 0.88 })
+        .poly(
+          [
+            -PLAYER_VISUAL_RADIUS - 5,
+            0,
+            -PLAYER_VISUAL_RADIUS - 0.5,
+            -4,
+            -PLAYER_VISUAL_RADIUS - 0.5,
+            4,
+          ],
+          true,
+        )
+        .fill({ color: COLORS.playerAmber, alpha: 0.92 });
+    }
+
     rig.dashAura.tint = bodyColor;
 
     const barrelColor = STARTER_WEAPONS[weaponId].base.color;
     rig.weaponGraphic.clear();
-    if (weaponId === 'breacher_shotgun') {
+    if (evolvedWeaponId === 'ricochet_minigun') {
+      rig.weaponGraphic
+        .roundRect(6, -6, 15, 12, 2.5)
+        .fill({ color: 0x1e293b })
+        .stroke({ color: COLORS.playerAmber, width: 1.5 })
+        .rect(17, -4.5, 13, 3)
+        .rect(17, 1.5, 13, 3)
+        .fill({ color: 0x334155 })
+        .stroke({ color: barrelColor, width: 1.1 })
+        .rect(26, -4.5, 5, 3)
+        .rect(26, 1.5, 5, 3)
+        .fill({ color: barrelColor })
+        .rect(17, -5.5, 3, 11)
+        .fill({ color: COLORS.playerAmber });
+    } else if (evolvedWeaponId === 'hellfire_dragons_breath') {
+      rig.weaponGraphic
+        .roundRect(7, -6, 15, 12, 2.5)
+        .fill({ color: 0x1e293b })
+        .stroke({ color: COLORS.playerAmber, width: 1.6 })
+        .poly([20, -6, 30, -8.5, 30, 8.5, 20, 6], true)
+        .fill({ color: 0xf97316 })
+        .stroke({ color: COLORS.playerAmber, width: 1.5 })
+        .rect(22, -3.5, 7, 7)
+        .fill({ color: 0xfef08a });
+    } else if (evolvedWeaponId === 'storm_chain_railgun') {
+      rig.weaponGraphic
+        .roundRect(5, -4.5, 20, 9, 2)
+        .fill({ color: 0x0f172a })
+        .stroke({ color: COLORS.playerAmber, width: 1.5 })
+        .rect(14, -4.2, 22, 2.3)
+        .rect(14, 1.9, 22, 2.3)
+        .fill({ color: 0x1e3a8a })
+        .stroke({ color: barrelColor, width: 1.2 })
+        .rect(16, -1.2, 19, 2.4)
+        .fill({ color: 0xe0f2fe })
+        .rect(16, -6, 4, 1.8)
+        .rect(16, 4.2, 4, 1.8)
+        .fill({ color: COLORS.playerAmber });
+    } else if (evolvedWeaponId === 'bio_nova_projector') {
+      rig.weaponGraphic
+        .roundRect(6, -6.5, 16, 13, 4)
+        .fill({ color: 0x0f172a })
+        .stroke({ color: COLORS.playerAmber, width: 1.6 })
+        .rect(18, -6.5, 7, 2.5)
+        .rect(18, 4, 7, 2.5)
+        .fill({ color: barrelColor })
+        .circle(25, 0, 5.8)
+        .fill({ color: barrelColor, alpha: 0.92 })
+        .circle(25, 0, 3)
+        .fill({ color: 0xe0f2fe, alpha: 0.98 })
+        .rect(16, -5.5, 3, 11)
+        .fill({ color: COLORS.playerAmber });
+    } else if (weaponId === 'breacher_shotgun') {
       rig.weaponGraphic
         .roundRect(8, -5, 16, 10, 2)
         .fill({ color: 0x1e293b })
@@ -2446,6 +2986,49 @@ export class ArenaRenderer {
       }
     }
     return null;
+  }
+
+  private acquireChainLightning(): PooledChainLightning {
+    let oldest = this.chainLightningPool[0];
+    for (const item of this.chainLightningPool) {
+      if (!item.active) {
+        return item;
+      }
+      if (oldest && item.ageSec > oldest.ageSec) {
+        oldest = item;
+      }
+    }
+    if (oldest) {
+      return oldest;
+    }
+    const g = new Graphics();
+    g.blendMode = 'add';
+    g.visible = false;
+    this.fxLayer.addChild(g);
+    const created: PooledChainLightning = {
+      graphic: g,
+      active: false,
+      ageSec: 0,
+      lifetimeSec: 0.28,
+    };
+    this.chainLightningPool.push(created);
+    return created;
+  }
+
+  private tracePolyline(g: Graphics, pts: readonly number[]): void {
+    const x0 = pts[0];
+    const y0 = pts[1];
+    if (x0 === undefined || y0 === undefined) {
+      return;
+    }
+    g.moveTo(x0, y0);
+    for (let i = 2; i < pts.length; i += 2) {
+      const px = pts[i];
+      const py = pts[i + 1];
+      if (px !== undefined && py !== undefined) {
+        g.lineTo(px, py);
+      }
+    }
   }
 
   private buildReticle(): void {

@@ -941,6 +941,40 @@ body {
   letter-spacing: 0.1em;
 }
 
+.hud-event-banner {
+  padding: 7px 16px;
+  border-radius: 9px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+  text-align: center;
+}
+
+.hud-event-banner.tone-amber {
+  background: rgba(28, 19, 8, 0.92);
+  border: 1px solid rgba(245, 158, 11, 0.85);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.55), 0 0 20px rgba(245, 158, 11, 0.25);
+  color: #fde68a;
+}
+
+.hud-event-banner.tone-cyan {
+  background: rgba(10, 22, 34, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.85);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.55), 0 0 20px rgba(56, 189, 248, 0.26);
+  color: #bae6fd;
+}
+
+.hud-event-banner.tone-gold {
+  background: rgba(30, 22, 6, 0.94);
+  border: 1px solid rgba(251, 191, 36, 0.95);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6), 0 0 26px rgba(251, 191, 36, 0.42);
+  color: #fef08a;
+}
+
 /* Top-center Boss Health Bar */
 
 @keyframes bossPhasePulse {
@@ -1169,7 +1203,83 @@ body {
   left: 16px;
   bottom: 16px;
   width: min(320px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   pointer-events: none;
+}
+
+.hud-build-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(13, 17, 23, 0.86);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.hud-build-bar:empty {
+  display: none;
+}
+
+.hud-build-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  line-height: 1.35;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-main);
+  white-space: nowrap;
+}
+
+.hud-build-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  box-shadow: 0 0 6px currentColor;
+}
+
+.hud-build-chip.is-primary {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(20, 30, 44, 0.92);
+}
+
+.hud-build-chip.is-primary.is-evolved {
+  border-color: rgba(251, 191, 36, 0.92);
+  background: rgba(40, 28, 8, 0.92);
+  color: #fef08a;
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.35);
+}
+
+.hud-build-chip.is-sub-cyan {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(14, 34, 52, 0.88);
+  color: #bae6fd;
+}
+
+.hud-build-chip.is-sub-violet {
+  border-color: rgba(192, 132, 252, 0.68);
+  background: rgba(34, 18, 52, 0.88);
+  color: #f3e8ff;
+}
+
+.hud-build-chip.is-mod {
+  border-color: rgba(74, 222, 128, 0.58);
+  background: rgba(12, 34, 24, 0.86);
+  color: #bbf7d0;
 }
 
 .hud-vitals-card {
@@ -1364,6 +1474,12 @@ body {
   gap: 8px;
   pointer-events: none;
   user-select: none;
+}
+
+@media (max-width: 1320px) {
+  .hud-upgrade-dock {
+    bottom: 225px;
+  }
 }
 
 .hud-upgrade-header {

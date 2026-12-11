@@ -95,7 +95,7 @@ export interface RectObstacle {
 
 export type MapObstacle = CircleObstacle | RectObstacle;
 
-export type HazardKind = 'toxic_puddle' | 'bio_sludge';
+export type HazardKind = 'toxic_puddle' | 'bio_sludge' | 'burn_pool';
 
 export interface MapHazard {
   readonly id: number;
