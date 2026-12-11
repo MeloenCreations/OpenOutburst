@@ -2,6 +2,7 @@ import {
   WORLD_SIZE,
   generateMap,
   normalizeRoomCode,
+  type ClientMessage,
   type MatchStartMessage,
   type RoomStateMessage,
 } from '@openoutburst/shared';
@@ -83,6 +84,14 @@ async function bootstrap(): Promise<void> {
       });
     },
     onStartMatch: () => {
+      if (import.meta.env.DEV) {
+        const waveParam = new URLSearchParams(window.location.search).get('wave');
+        const parsedWave = waveParam ? Number.parseInt(waveParam, 10) : NaN;
+        if (Number.isFinite(parsedWave) && parsedWave >= 1) {
+          network.send({ type: 'start_match', wave: parsedWave } as ClientMessage);
+          return;
+        }
+      }
       network.send({ type: 'start_match' });
     },
     onLeaveLobby: () => {

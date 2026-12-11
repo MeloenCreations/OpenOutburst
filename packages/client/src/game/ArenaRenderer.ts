@@ -48,6 +48,7 @@ export interface RenderZombieState {
   archetype: ZombieArchetype | BossArchetype;
   isBoss: boolean;
   isMiniBoss: boolean;
+  bossPhase?: 1 | 2;
   x: number;
   y: number;
   angle: number;
@@ -109,6 +110,7 @@ interface PooledZombieRig {
   container: Container;
   shadowGraphic: Graphics;
   auraGraphic: Graphics;
+  secondaryAuraGraphic: Graphics;
   chillRing: Graphics;
   hullGroup: Container;
   bodyGraphic: Graphics;
@@ -118,6 +120,7 @@ interface PooledZombieRig {
   lastArchetype: ZombieArchetype | BossArchetype | null;
   lastIsBoss: boolean;
   lastIsMiniBoss: boolean;
+  lastBossPhase: 1 | 2;
   lastRadius: number;
 }
 
@@ -386,7 +389,7 @@ export class ArenaRenderer {
     }
 
     const angle = ev.angle ?? 0;
-    const length = ev.length ?? 280;
+    const length = ev.length ?? (ev.shape === 'beam' ? 650 : 280);
     this.activeTelegraphs.push({
       shape: ev.shape,
       x: ev.x,
@@ -813,42 +816,77 @@ export class ArenaRenderer {
           .lineTo(0, tickOut)
           .stroke({ color: 0xf5d0fe, width: 2, alpha: 0.9 });
       } else {
-        // 'beam': sweeping plasma cone or static laser corridor (M2.2 ready)
+        // 'beam': warning lock-on targeting laser (sweepRad === 0) or blazing sweeping plasma beam
         const len = Math.max(48, tg.length);
         gfx.position.set(tg.x, tg.y);
 
-        if (Math.abs(tg.sweepRad) > 0.02) {
+        if (Math.abs(tg.sweepRad) > 0.001) {
           gfx.rotation = 0;
-          const endAngle = tg.angle + tg.sweepRad;
-          const start = Math.min(tg.angle, endAngle);
-          const end = Math.max(tg.angle, endAngle);
-          const sweepCur = tg.angle + tg.sweepRad * progress;
+          const curAngle = tg.angle + tg.sweepRad * progress;
+          const endX = Math.cos(curAngle) * len;
+          const endY = Math.sin(curAngle) * len;
 
+          const sectorStart = Math.min(tg.angle, tg.angle + tg.sweepRad);
+          const sectorEnd = Math.max(tg.angle, tg.angle + tg.sweepRad);
           gfx
             .moveTo(0, 0)
-            .lineTo(Math.cos(start) * len, Math.sin(start) * len)
-            .arc(0, 0, len, start, end)
+            .lineTo(Math.cos(sectorStart) * len, Math.sin(sectorStart) * len)
+            .arc(0, 0, len, sectorStart, sectorEnd)
             .lineTo(0, 0)
-            .fill({ color: COLORS.telegraphRed, alpha: 0.14 })
-            .stroke({ color: COLORS.telegraphRed, width: 2, alpha: 0.85 });
+            .fill({ color: COLORS.zombieNecroViolet, alpha: 0.08 });
+
+          const flicker = 0.88 + 0.12 * Math.sin(this.animTimeSec * 28);
+          gfx
+            .moveTo(0, 0)
+            .lineTo(endX, endY)
+            .stroke({ color: COLORS.zombieNecroViolet, width: 24, alpha: 0.36 * flicker })
+            .moveTo(0, 0)
+            .lineTo(endX, endY)
+            .stroke({ color: 0xe879f9, width: 12, alpha: 0.86 * flicker })
+            .moveTo(0, 0)
+            .lineTo(endX, endY)
+            .stroke({ color: 0xffffff, width: 5, alpha: 0.98 });
+
+          gfx
+            .circle(0, 0, 16)
+            .fill({ color: COLORS.zombieNecroViolet, alpha: 0.45 })
+            .circle(0, 0, 7)
+            .fill({ color: 0xffffff, alpha: 0.95 })
+            .circle(endX, endY, 10)
+            .fill({ color: 0xe879f9, alpha: 0.7 });
+        } else {
+          const pulse = 0.5 + 0.5 * Math.sin(this.animTimeSec * 20);
+          const intensity = 0.3 + 0.7 * progress;
+          gfx.rotation = tg.angle;
 
           gfx
             .moveTo(0, 0)
-            .lineTo(Math.cos(sweepCur) * len, Math.sin(sweepCur) * len)
+            .lineTo(len, 0)
+            .stroke({
+              color: COLORS.zombieNecroViolet,
+              width: 12 + 8 * progress,
+              alpha: (0.12 + 0.16 * pulse) * intensity,
+            })
+            .moveTo(0, 0)
+            .lineTo(len, 0)
+            .stroke({
+              color: COLORS.telegraphRed,
+              width: 4 + 4 * progress,
+              alpha: (0.4 + 0.35 * pulse) * intensity,
+            })
+            .moveTo(0, 0)
+            .lineTo(len, 0)
             .stroke({
               color: 0xfca5a5,
-              width: clamp(tg.radius * 0.35, 3, 12),
-              alpha: 0.95,
+              width: 1.8,
+              alpha: 0.55 + 0.45 * progress,
+            })
+            .circle(0, 0, 12 - 5 * progress)
+            .stroke({
+              color: COLORS.telegraphRed,
+              width: 2,
+              alpha: (0.5 + 0.4 * pulse) * intensity,
             });
-        } else {
-          const halfW = clamp(tg.radius, 8, 48);
-          gfx.rotation = tg.angle;
-          gfx
-            .rect(0, -halfW, len, halfW * 2)
-            .fill({ color: COLORS.telegraphRed, alpha: 0.14 })
-            .stroke({ color: COLORS.telegraphRed, width: 2, alpha: 0.88 })
-            .rect(0, -halfW * progress, len, halfW * 2 * progress)
-            .fill({ color: 0xfca5a5, alpha: 0.32 });
         }
       }
     }
@@ -876,24 +914,57 @@ export class ArenaRenderer {
       rig.container.position.set(z.x, z.y);
       rig.hullGroup.rotation = z.angle;
 
+      const bossPhase = z.bossPhase ?? 1;
+
       if (
         rig.lastArchetype !== z.archetype ||
         rig.lastIsBoss !== z.isBoss ||
         rig.lastIsMiniBoss !== z.isMiniBoss ||
+        rig.lastBossPhase !== bossPhase ||
         Math.abs(rig.lastRadius - z.radius) > 0.25
       ) {
         this.redrawZombieRigGeometry(rig, z);
         rig.lastArchetype = z.archetype;
         rig.lastIsBoss = z.isBoss;
         rig.lastIsMiniBoss = z.isMiniBoss;
+        rig.lastBossPhase = bossPhase;
         rig.lastRadius = z.radius;
       }
 
-      if (!z.isBoss && z.archetype === 'bloater') {
+      if (z.isBoss) {
+        if (z.archetype === 'broodmother') {
+          const pulse = 1 + 0.035 * Math.sin(this.animTimeSec * 4.5 + z.id);
+          rig.hullGroup.scale.set(pulse);
+          rig.hullGroup.position.y = 0;
+        } else if (z.archetype === 'plague_archon') {
+          rig.hullGroup.scale.set(1);
+          rig.hullGroup.position.y = Math.sin(this.animTimeSec * 3.5 + z.id) * 4;
+        } else {
+          rig.hullGroup.scale.set(1);
+          rig.hullGroup.position.y = 0;
+        }
+
+        const spinMult = bossPhase === 2 ? 1.85 : 1;
+        rig.auraGraphic.rotation = this.animTimeSec * 0.85 * spinMult;
+        rig.secondaryAuraGraphic.rotation = -this.animTimeSec * 1.25 * spinMult;
+
+        if (bossPhase === 2) {
+          const ragePulse = 0.5 + 0.5 * Math.sin(this.animTimeSec * 9.5 + z.id);
+          rig.auraGraphic.alpha = 0.78 + 0.22 * ragePulse;
+          rig.auraGraphic.scale.set(1 + 0.06 * ragePulse);
+          rig.secondaryAuraGraphic.alpha = 0.72 + 0.28 * (1 - ragePulse);
+          rig.secondaryAuraGraphic.scale.set(1 + 0.04 * (1 - ragePulse));
+        } else {
+          rig.auraGraphic.alpha = 0.76 + 0.24 * Math.sin(this.animTimeSec * 5 + z.id);
+          rig.auraGraphic.scale.set(1);
+          rig.secondaryAuraGraphic.alpha = 0.75 + 0.2 * Math.cos(this.animTimeSec * 4.2 + z.id);
+          rig.secondaryAuraGraphic.scale.set(1);
+        }
+      } else if (z.archetype === 'bloater') {
         const pulse = 1 + 0.08 * Math.sin(this.animTimeSec * 7 + z.id * 0.7);
         rig.hullGroup.scale.set(pulse);
         rig.hullGroup.position.y = 0;
-      } else if (!z.isBoss && z.archetype === 'necro_lich') {
+      } else if (z.archetype === 'necro_lich') {
         rig.hullGroup.scale.set(1);
         rig.hullGroup.position.y = Math.sin(this.animTimeSec * 4.5 + z.id) * 3.5;
       } else {
@@ -901,10 +972,15 @@ export class ArenaRenderer {
         rig.hullGroup.position.y = 0;
       }
 
-      if (z.isBoss) {
-        rig.auraGraphic.alpha = 0.75 + 0.25 * Math.sin(this.animTimeSec * 5 + z.id);
-      } else if (z.isMiniBoss) {
+      if (!z.isBoss && z.isMiniBoss) {
+        rig.auraGraphic.rotation = 0;
+        rig.auraGraphic.scale.set(1);
         rig.auraGraphic.alpha = 0.8 + 0.2 * Math.sin(this.animTimeSec * 4 + z.id);
+        rig.secondaryAuraGraphic.visible = false;
+      } else if (!z.isBoss) {
+        rig.auraGraphic.rotation = 0;
+        rig.auraGraphic.scale.set(1);
+        rig.secondaryAuraGraphic.visible = false;
       }
 
       rig.chillRing.visible = z.slowed;
@@ -1417,6 +1493,8 @@ export class ArenaRenderer {
     const container = new Container();
     const shadowGraphic = new Graphics();
     const auraGraphic = new Graphics();
+    const secondaryAuraGraphic = new Graphics();
+    secondaryAuraGraphic.visible = false;
     const chillRing = new Graphics();
     const hullGroup = new Container();
     const bodyGraphic = new Graphics();
@@ -1429,13 +1507,21 @@ export class ArenaRenderer {
     const hpBarFill = new Graphics();
     hpGroup.addChild(hpBarBg, hpBarFill);
 
-    container.addChild(shadowGraphic, auraGraphic, chillRing, hullGroup, hpGroup);
+    container.addChild(
+      shadowGraphic,
+      auraGraphic,
+      secondaryAuraGraphic,
+      chillRing,
+      hullGroup,
+      hpGroup,
+    );
     this.entityLayer.addChild(container);
 
     return {
       container,
       shadowGraphic,
       auraGraphic,
+      secondaryAuraGraphic,
       chillRing,
       hullGroup,
       bodyGraphic,
@@ -1445,6 +1531,7 @@ export class ArenaRenderer {
       lastArchetype: null,
       lastIsBoss: false,
       lastIsMiniBoss: false,
+      lastBossPhase: 1,
       lastRadius: -1,
     };
   }
@@ -1474,14 +1561,84 @@ export class ArenaRenderer {
       .stroke({ color: COLORS.playerCyan, width: 2, alpha: 0.9 });
 
     rig.auraGraphic.clear();
+    rig.secondaryAuraGraphic.clear();
+    rig.secondaryAuraGraphic.visible = false;
+
     if (z.isBoss) {
+      const isPhase2 = z.bossPhase === 2;
       rig.auraGraphic.visible = true;
-      rig.auraGraphic
-        .circle(0, 0, r + 7)
-        .fill({ color: accentColor, alpha: 0.08 })
-        .stroke({ color: accentColor, width: 2.6, alpha: 0.9 })
-        .circle(0, 0, r + 14)
-        .stroke({ color: accentColor, width: 1.8, alpha: 0.5 });
+
+      if (isPhase2) {
+        // Intensified pulsing crimson/magenta Phase 2 rage aura
+        rig.auraGraphic
+          .circle(0, 0, r + 14)
+          .fill({ color: COLORS.enemyPvpCrimson, alpha: 0.16 })
+          .stroke({ color: COLORS.enemyPvpCrimson, width: 3.2, alpha: 0.96 })
+          .circle(0, 0, r + 21)
+          .stroke({ color: COLORS.zombieNecroViolet, width: 2, alpha: 0.72 });
+
+        for (let i = 0; i < 8; i++) {
+          const a = (Math.PI * 2 * i) / 8;
+          const inR = r + 14;
+          const outR = r + 24;
+          rig.auraGraphic
+            .moveTo(Math.cos(a) * inR, Math.sin(a) * inR)
+            .lineTo(Math.cos(a) * outR, Math.sin(a) * outR);
+        }
+        rig.auraGraphic.stroke({ color: COLORS.enemyPvpCrimson, width: 2.4, alpha: 0.9 });
+
+        rig.secondaryAuraGraphic.visible = true;
+        rig.secondaryAuraGraphic
+          .circle(0, 0, r + 9)
+          .stroke({ color: 0xf0abfc, width: 2.2, alpha: 0.85 });
+        for (let i = 0; i < 4; i++) {
+          const a = (Math.PI * 2 * i) / 4;
+          rig.secondaryAuraGraphic.circle(Math.cos(a) * (r + 9), Math.sin(a) * (r + 9), 3.2);
+        }
+        rig.secondaryAuraGraphic.fill({ color: COLORS.enemyPvpCrimson, alpha: 0.95 });
+      } else if (z.archetype === 'plague_archon') {
+        // Counter-rotating arcane halo rings
+        rig.auraGraphic
+          .circle(0, 0, r + 14)
+          .fill({ color: accentColor, alpha: 0.08 })
+          .stroke({ color: accentColor, width: 2.2, alpha: 0.85 });
+        for (let i = 0; i < 6; i++) {
+          const a = (Math.PI * 2 * i) / 6;
+          rig.auraGraphic.circle(Math.cos(a) * (r + 14), Math.sin(a) * (r + 14), 2.8);
+        }
+        rig.auraGraphic.fill({ color: 0xf0abfc, alpha: 0.95 });
+
+        rig.secondaryAuraGraphic.visible = true;
+        const innerHaloPts: number[] = [];
+        for (let i = 0; i < 4; i++) {
+          const a = (Math.PI * 2 * i) / 4;
+          innerHaloPts.push(Math.cos(a) * (r + 8), Math.sin(a) * (r + 8));
+        }
+        rig.secondaryAuraGraphic
+          .poly(innerHaloPts, true)
+          .stroke({ color: 0xe879f9, width: 2, alpha: 0.88 })
+          .circle(0, 0, r + 6)
+          .stroke({ color: accentColor, width: 1.5, alpha: 0.65 });
+      } else if (z.archetype === 'broodmother') {
+        // Rotating outer spore ring
+        rig.auraGraphic
+          .circle(0, 0, r + 10)
+          .fill({ color: accentColor, alpha: 0.08 })
+          .stroke({ color: accentColor, width: 2.4, alpha: 0.86 });
+        for (let i = 0; i < 6; i++) {
+          const a = (Math.PI * 2 * i) / 6;
+          rig.auraGraphic.circle(Math.cos(a) * (r + 10), Math.sin(a) * (r + 10), 3);
+        }
+        rig.auraGraphic.fill({ color: 0xd9f99d, alpha: 0.92 });
+      } else {
+        // Siege Behemoth perimeter ring
+        rig.auraGraphic
+          .circle(0, 0, r + 8)
+          .fill({ color: accentColor, alpha: 0.08 })
+          .stroke({ color: accentColor, width: 2.6, alpha: 0.88 })
+          .circle(0, 0, r + 14)
+          .stroke({ color: accentColor, width: 1.6, alpha: 0.45 });
+      }
     } else if (z.isMiniBoss) {
       rig.auraGraphic.visible = true;
       const crownR = r + 6;
@@ -1663,54 +1820,126 @@ export class ArenaRenderer {
     accentColor: number,
   ): void {
     if (archetype === 'siege_behemoth') {
+      // Heavy dark-iron octagonal chassis with twin orange molten vents + front battering shields
       const pts: number[] = [];
       for (let i = 0; i < 8; i++) {
         const a = (Math.PI * 2 * i) / 8 + Math.PI / 8;
         pts.push(Math.cos(a) * r, Math.sin(a) * r);
       }
       g.poly(pts, true)
-        .fill({ color: fillColor })
-        .stroke({ color: accentColor, width: 4, alpha: 0.98 });
-      g.roundRect(-r * 0.52, -r * 0.95, r * 0.92, r * 0.34, 4)
-        .roundRect(-r * 0.52, r * 0.61, r * 0.92, r * 0.34, 4)
+        .fill({ color: 0x1f2937 })
+        .stroke({ color: 0x64748b, width: 3.5, alpha: 0.95 });
+
+      // Inner armored iron plating
+      const innerPts: number[] = [];
+      for (let i = 0; i < 8; i++) {
+        const a = (Math.PI * 2 * i) / 8 + Math.PI / 8;
+        innerPts.push(Math.cos(a) * r * 0.72, Math.sin(a) * r * 0.72);
+      }
+      g.poly(innerPts, true)
+        .fill({ color: 0x111827 })
+        .stroke({ color: accentColor, width: 2, alpha: 0.85 });
+
+      // Twin orange molten vents on flanks
+      g.roundRect(-r * 0.55, -r * 0.74, r * 0.58, r * 0.28, 4)
+        .roundRect(-r * 0.55, r * 0.46, r * 0.58, r * 0.28, 4)
         .fill({ color: 0x431407 })
-        .stroke({ color: accentColor, width: 2 });
-      g.circle(0, 0, r * 0.36).fill({ color: accentColor, alpha: 0.95 });
-      g.circle(0, 0, r * 0.16).fill({ color: 0xffffff, alpha: 0.95 });
+        .stroke({ color: accentColor, width: 1.8, alpha: 0.95 });
+      g.roundRect(-r * 0.46, -r * 0.66, r * 0.4, r * 0.12, 2)
+        .roundRect(-r * 0.46, r * 0.54, r * 0.4, r * 0.12, 2)
+        .fill({ color: 0xfef08a, alpha: 0.96 });
+
+      // Front battering shields along +X
+      g.poly(
+        [
+          r * 0.52,
+          -r * 0.76,
+          r * 1.06,
+          -r * 0.46,
+          r * 1.08,
+          -r * 0.08,
+          r * 0.56,
+          -r * 0.16,
+        ],
+        true,
+      )
+        .poly(
+          [
+            r * 0.52,
+            r * 0.76,
+            r * 1.06,
+            r * 0.46,
+            r * 1.08,
+            r * 0.08,
+            r * 0.56,
+            r * 0.16,
+          ],
+          true,
+        )
+        .fill({ color: 0x334155 })
+        .stroke({ color: accentColor, width: 2.6, alpha: 0.98 });
+
+      // Molten reactor core
+      g.circle(-r * 0.04, 0, r * 0.28).fill({ color: accentColor, alpha: 0.95 });
+      g.circle(-r * 0.04, 0, r * 0.13).fill({ color: 0xfef08a, alpha: 0.98 });
       return;
     }
 
     if (archetype === 'plague_archon') {
+      // Floating violet geometric diamond/star with bright magenta core
       const pts: number[] = [];
       for (let i = 0; i < 8; i++) {
         const a = (Math.PI * 2 * i) / 8;
-        const rad = i % 2 === 0 ? r * 1.15 : r * 0.64;
+        const rad = i % 2 === 0 ? r * 1.16 : r * 0.6;
         pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
       }
       g.poly(pts, true)
         .fill({ color: fillColor })
         .stroke({ color: accentColor, width: 3.4, alpha: 0.98 });
-      g.poly([r * 0.55, 0, 0, r * 0.45, -r * 0.55, 0, 0, -r * 0.45], true).fill({
-        color: 0xf0abfc,
-        alpha: 0.95,
-      });
+
+      // Inner rotated geometric diamond
+      g.poly([r * 0.68, 0, 0, r * 0.56, -r * 0.68, 0, 0, -r * 0.56], true)
+        .fill({ color: 0x2e1065 })
+        .stroke({ color: 0xe879f9, width: 2.2, alpha: 0.95 });
+
+      // Bright magenta core
+      g.circle(0, 0, r * 0.3).fill({ color: 0xe879f9, alpha: 0.95 });
+      g.circle(0, 0, r * 0.16).fill({ color: 0xf5d0fe, alpha: 0.98 });
+      g.circle(0, 0, r * 0.07).fill({ color: 0xffffff, alpha: 1 });
       return;
     }
 
-    // broodmother
+    // broodmother: large organic toxic-green matriarch body with 6 glowing spore bulbs + acid core
     const pts: number[] = [];
     for (let i = 0; i < 12; i++) {
       const a = (Math.PI * 2 * i) / 12;
-      const rad = i % 2 === 0 ? r * 1.06 : r * 0.84;
+      const rad = i % 2 === 0 ? r * 1.04 : r * 0.86;
       pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
     }
     g.poly(pts, true)
       .fill({ color: fillColor })
       .stroke({ color: accentColor, width: 3.4, alpha: 0.98 });
-    g.circle(-r * 0.3, -r * 0.25, r * 0.24)
-      .circle(-r * 0.3, r * 0.25, r * 0.24)
-      .circle(r * 0.2, 0, r * 0.26)
-      .fill({ color: accentColor, alpha: 0.9 });
+
+    // Inner organic carapace
+    g.circle(0, 0, r * 0.64)
+      .fill({ color: 0x14532d, alpha: 0.9 })
+      .stroke({ color: 0x22c55e, width: 1.5, alpha: 0.65 });
+
+    // 6 glowing spore bulbs around the rim
+    for (let i = 0; i < 6; i++) {
+      const a = (Math.PI * 2 * i) / 6;
+      const bx = Math.cos(a) * r * 0.76;
+      const by = Math.sin(a) * r * 0.76;
+      g.circle(bx, by, r * 0.2)
+        .fill({ color: accentColor, alpha: 0.95 })
+        .stroke({ color: 0x052e16, width: 1.6 });
+      g.circle(bx, by, r * 0.09).fill({ color: 0xd9f99d, alpha: 0.98 });
+    }
+
+    // Pulsing acid core
+    g.circle(0, 0, r * 0.34).fill({ color: 0x22c55e, alpha: 0.92 });
+    g.circle(0, 0, r * 0.2).fill({ color: 0xd9f99d, alpha: 0.96 });
+    g.circle(0, 0, r * 0.08).fill({ color: 0xffffff, alpha: 0.98 });
   }
 
   private acquirePlayerRig(): PooledPlayerRig {

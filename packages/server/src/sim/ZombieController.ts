@@ -46,6 +46,13 @@ export interface SimZombie extends SpatialItem {
   summonCooldownSec: number;
   contactCooldownSec: number;
   bossPhase?: 1 | 2;
+  patternIndex?: number;
+  patternStep?: number;
+  patternTimerSec?: number;
+  patternSubTimerSec?: number;
+  blinkTargetX?: number;
+  blinkTargetY?: number;
+  pendingSpawnSpots?: Array<{ x: number; y: number }>;
 }
 
 export interface PendingMortar {

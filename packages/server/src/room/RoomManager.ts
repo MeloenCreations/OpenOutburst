@@ -123,7 +123,14 @@ export class RoomManager {
           typeof maybeSeed === 'number' && Number.isFinite(maybeSeed)
             ? Math.trunc(maybeSeed)
             : undefined;
-        this.handleStartMatch(conn, seedOverride);
+        const maybeWave = (msg as { wave?: unknown }).wave;
+        const waveOverride =
+          process.env.NODE_ENV !== 'production' &&
+          typeof maybeWave === 'number' &&
+          Number.isFinite(maybeWave)
+            ? Math.max(1, Math.min(50, Math.trunc(maybeWave)))
+            : undefined;
+        this.handleStartMatch(conn, seedOverride, waveOverride);
         return;
       }
       case 'input':
@@ -368,7 +375,11 @@ export class RoomManager {
     this.broadcastRoomState(room);
   }
 
-  private handleStartMatch(conn: RoomConnection, seedOverride?: number): void {
+  private handleStartMatch(
+    conn: RoomConnection,
+    seedOverride?: number,
+    initialWave?: number,
+  ): void {
     const context = this.getPlayerRoom(conn);
     if (!context) return;
     const { room } = context;
@@ -390,6 +401,7 @@ export class RoomManager {
       seed,
       mode: room.settings.mode,
       difficulty: room.settings.difficulty,
+      initialWave,
     });
 
     for (const p of room.players) {

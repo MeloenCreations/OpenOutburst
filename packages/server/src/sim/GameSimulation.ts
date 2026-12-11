@@ -1,4 +1,5 @@
 import {
+  BOSS_DEFS,
   BR_PVP_GRACE_SEC,
   COLORS,
   COOP_BLEEDOUT_SEC,
@@ -11,6 +12,7 @@ import {
   DIFFICULTY_PRESETS,
   FIXED_DT,
   MAX_PLAYERS_PER_ROOM,
+  MINI_BOSS_CANDIDATES,
   MINI_BOSS_HP_MULTIPLIER,
   MINI_BOSS_RADIUS_MULTIPLIER,
   MINI_BOSS_SCORE_MULTIPLIER,
@@ -30,12 +32,14 @@ import {
   createPrng,
   distSq,
   generateMap,
+  getBossForWave,
   getCoopPlayerScale,
   getWeaponProfile,
   normalize,
   resolveCircleObstacle,
   sanitizeNickname,
   stepPlayerMovement,
+  type BossArchetype,
   type DamageEventStyle,
   type Difficulty,
   type DifficultyModifiers,
@@ -63,6 +67,11 @@ import {
 } from '@openoutburst/shared';
 import { SpatialHashGrid, type SpatialItem } from '@openoutburst/shared';
 import {
+  stepBossAI,
+  type BossStepContext,
+  type PendingBeam,
+} from './BossController.js';
+import {
   getBloaterBulletCount,
   resolveZombieObstaclesAndBounds,
   stepZombieAI,
@@ -70,7 +79,6 @@ import {
   type PendingMortar,
   type SimZombie,
   type ZombieBulletSpawn,
-  type ZombieStepContext,
   type ZombieTargetPlayer,
 } from './ZombieController.js';
 
@@ -228,6 +236,7 @@ export class GameSimulation {
 
   private bullets: SimProjectile[] = [];
   private pendingMortars: PendingMortar[] = [];
+  private pendingBeams: PendingBeam[] = [];
   private tempHazards: TempHazard[] = [];
   private events: SimEvent[] = [];
   private tick = 0;
@@ -341,17 +350,35 @@ export class GameSimulation {
     return this.pendingMortars;
   }
 
+  public getPendingBeams(): ReadonlyArray<PendingBeam> {
+    return this.pendingBeams;
+  }
+
   public getEvents(): readonly SimEvent[] {
     return this.events;
   }
 
   public getWaveState(): WaveState {
-    return {
+    const state: WaveState = {
       wave: this.wave,
       inBreather: this.inBreather,
       breatherRemainingSec: Number(this.breatherRemainingSec.toFixed(2)),
       zombiesRemaining: this.zombies.size + this.zombiesToSpawnInWave,
     };
+
+    for (const z of this.zombies.values()) {
+      if (z.isBoss && z.hp > 0) {
+        const def = BOSS_DEFS[z.archetype as BossArchetype];
+        state.bossName = def.name;
+        state.bossArchetype = z.archetype as BossArchetype;
+        state.bossHp = Math.round(z.hp);
+        state.bossMaxHp = Math.round(z.maxHp);
+        state.bossPhase = z.bossPhase ?? 1;
+        break;
+      }
+    }
+
+    return state;
   }
 
   public getScoreState(): ScoreState {
@@ -500,6 +527,67 @@ export class GameSimulation {
     return zombie;
   }
 
+  public spawnBoss(
+    archetype: BossArchetype,
+    x: number,
+    y: number,
+    options: { hpScale?: number; attackCooldownSec?: number } = {},
+  ): SimZombie {
+    const def = BOSS_DEFS[archetype];
+    const playerScale = getCoopPlayerScale(Math.max(1, this.players.size));
+    const waveTierScale = 1 + Math.max(0, Math.floor(this.wave / 5) - 1) * 0.25;
+    const hpScale = options.hpScale ?? 1;
+    const maxHp = Math.max(
+      1,
+      Math.round(
+        def.maxHp *
+          playerScale *
+          this.difficultyMods.zombieHpMultiplier *
+          waveTierScale *
+          hpScale,
+      ),
+    );
+
+    const boss: SimZombie = {
+      id: this.nextZombieId++,
+      archetype,
+      isBoss: true,
+      isMiniBoss: false,
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      angle: 0,
+      hp: maxHp,
+      maxHp,
+      radius: def.radius,
+      speed: def.speed * this.difficultyMods.zombieSpeedMultiplier,
+      contactDamage: def.contactDamage,
+      scorePoints: 0,
+      xpValue: def.xpValue,
+      slowFactor: 1.0,
+      slowTimerSec: 0,
+      attackCooldownSec: options.attackCooldownSec ?? 0.5,
+      state: 'chase',
+      stateTimerSec: 0,
+      chargeDirX: 1,
+      chargeDirY: 0,
+      spiralAngle: 0,
+      summonCooldownSec: 0,
+      contactCooldownSec: 0,
+      bossPhase: 1,
+      patternIndex: 0,
+      patternStep: 0,
+      patternTimerSec: 0,
+      patternSubTimerSec: 0,
+    };
+
+    resolveZombieObstaclesAndBounds(boss, this.obstacleGrid, this.map.worldSize);
+    this.zombies.set(boss.id, boss);
+    this.zombieGrid.insert(boss);
+    return boss;
+  }
+
   public queueInput(playerId: string, input: SimPlayerInput): void {
     const player = this.players.get(playerId);
     if (!player) return;
@@ -532,8 +620,7 @@ export class GameSimulation {
     if (this.config.mode === 'coop' && !this.waveInitialized && this.players.size > 0) {
       this.waveInitialized = true;
       if (this.config.autoWaves) {
-        this.zombiesToSpawnInWave = this.computeWaveTotal(this.wave);
-        this.spawnTimerSec = 0.5;
+        this.startCoopWave();
       }
     }
 
@@ -544,6 +631,7 @@ export class GameSimulation {
     this.stepProximityRevives(dt);
     this.stepZombies(dt);
     this.stepPendingMortars(dt);
+    this.stepPendingBeams(dt);
     this.stepProjectiles(dt);
 
     if (this.config.mode === 'coop') {
@@ -897,7 +985,7 @@ export class GameSimulation {
       }
     }
 
-    const ctx: ZombieStepContext = {
+    const ctx: BossStepContext = {
       dt,
       wave: this.wave,
       difficulty: this.difficultyMods,
@@ -917,6 +1005,9 @@ export class GameSimulation {
       spawnMortar: (mortar) => {
         this.pendingMortars.push(mortar);
       },
+      spawnBeam: (beam) => {
+        this.pendingBeams.push(beam);
+      },
       summonZombie: (archetype, sx, sy) => {
         if (this.zombies.size < MAX_ACTIVE_ZOMBIES) {
           this.spawnZombie(archetype, sx, sy);
@@ -933,7 +1024,11 @@ export class GameSimulation {
         continue;
       }
 
-      stepZombieAI(zombie, ctx);
+      if (zombie.isBoss) {
+        stepBossAI(zombie, ctx);
+      } else {
+        stepZombieAI(zombie, ctx);
+      }
 
       if (zombie.hp <= 0 || !this.zombies.has(zombie.id)) {
         continue;
@@ -1007,6 +1102,61 @@ export class GameSimulation {
     this.pendingMortars = surviving;
   }
 
+  private stepPendingBeams(dt: number): void {
+    if (this.pendingBeams.length === 0) return;
+
+    const surviving: PendingBeam[] = [];
+    for (const beam of this.pendingBeams) {
+      const boss = this.zombies.get(beam.bossId);
+      if (!boss || boss.hp <= 0) {
+        continue;
+      }
+
+      beam.elapsedSec += dt;
+      const progress = clamp(beam.elapsedSec / Math.max(0.001, beam.durationSec), 0, 1);
+      const angle = beam.startAngle + beam.sweepRad * progress;
+      const endX = beam.x + Math.cos(angle) * beam.length;
+      const endY = beam.y + Math.sin(angle) * beam.length;
+
+      for (const [playerId, cd] of beam.tickDamageCooldownByPlayer) {
+        const nextCd = cd - dt;
+        if (nextCd <= 0) {
+          beam.tickDamageCooldownByPlayer.delete(playerId);
+        } else {
+          beam.tickDamageCooldownByPlayer.set(playerId, nextCd);
+        }
+      }
+
+      const abx = endX - beam.x;
+      const aby = endY - beam.y;
+      const abLenSq = abx * abx + aby * aby;
+      const hitRadius = PLAYER_HITBOX_RADIUS + beam.width * 0.5;
+      const hitRadiusSq = hitRadius * hitRadius;
+
+      for (const player of this.players.values()) {
+        if (player.lifeState !== 'alive') continue;
+        if (player.dashTimeRemainingSec > 0 || player.invulnTimerSec > 0) continue;
+        if (beam.tickDamageCooldownByPlayer.has(player.id)) continue;
+
+        let t = 0;
+        if (abLenSq > 0) {
+          t = clamp(((player.x - beam.x) * abx + (player.y - beam.y) * aby) / abLenSq, 0, 1);
+        }
+        const closestX = beam.x + abx * t;
+        const closestY = beam.y + aby * t;
+        if (distSq(player.x, player.y, closestX, closestY) <= hitRadiusSq) {
+          beam.tickDamageCooldownByPlayer.set(player.id, 0.25);
+          this.damagePlayer(player, beam.damage, 'normal');
+        }
+      }
+
+      if (beam.elapsedSec < beam.durationSec) {
+        surviving.push(beam);
+      }
+    }
+    this.pendingBeams = surviving;
+  }
+
   private stepComboDecay(dt: number): void {
     if (this.comboTimerSec > 0) {
       this.comboTimerSec = Math.max(0, this.comboTimerSec - dt);
@@ -1017,6 +1167,34 @@ export class GameSimulation {
     }
   }
 
+  private startCoopWave(): void {
+    if (this.wave % 5 === 0) {
+      const bossArchetype = getBossForWave(this.wave);
+      const bossRadius = BOSS_DEFS[bossArchetype].radius;
+      const pos = this.findClearWaveSpawnPosition(bossRadius);
+      this.spawnBoss(bossArchetype, pos.x, pos.y);
+      this.zombiesToSpawnInWave = Math.round(this.computeWaveTotal(this.wave) * 0.45);
+      this.spawnTimerSec = 1.2;
+      return;
+    }
+
+    if (this.wave % 3 === 0) {
+      const candidateIndex = Math.floor(this.prng.next() * MINI_BOSS_CANDIDATES.length);
+      const miniArch = MINI_BOSS_CANDIDATES[candidateIndex] ?? 'brute';
+      const miniRadius = Math.round(
+        ZOMBIE_DEFS[miniArch].radius * MINI_BOSS_RADIUS_MULTIPLIER,
+      );
+      const pos = this.findClearWaveSpawnPosition(miniRadius);
+      this.spawnZombie(miniArch, pos.x, pos.y, {
+        isMiniBoss: true,
+        hpScale: getCoopPlayerScale(Math.max(1, this.players.size)),
+      });
+    }
+
+    this.zombiesToSpawnInWave = this.computeWaveTotal(this.wave);
+    this.spawnTimerSec = 0.5;
+  }
+
   private stepCoopWaves(dt: number): void {
     if (this.inBreather) {
       this.breatherRemainingSec = Math.max(0, this.breatherRemainingSec - dt);
@@ -1024,8 +1202,7 @@ export class GameSimulation {
         this.inBreather = false;
         this.wave += 1;
         this.waveHadDown = false;
-        this.zombiesToSpawnInWave = this.computeWaveTotal(this.wave);
-        this.spawnTimerSec = 0.5;
+        this.startCoopWave();
       }
       return;
     }
@@ -1172,9 +1349,7 @@ export class GameSimulation {
     return 'shambler';
   }
 
-  private spawnWaveZombie(): void {
-    const archetype = this.pickWaveArchetype();
-    const def = ZOMBIE_DEFS[archetype];
+  private findClearWaveSpawnPosition(entityRadius: number): { x: number; y: number } {
     const aliveList: SimPlayer[] = [];
     for (const p of this.players.values()) {
       if (p.lifeState === 'alive') {
@@ -1199,10 +1374,10 @@ export class GameSimulation {
       const cx = clamp(anchor.x + Math.cos(angle) * distPx, minBound, maxBound);
       const cy = clamp(anchor.y + Math.sin(angle) * distPx, minBound, maxBound);
 
-      const hits = this.obstacleGrid.queryCircle(cx, cy, def.radius + 10, this.obstacleScratch);
+      const hits = this.obstacleGrid.queryCircle(cx, cy, entityRadius + 10, this.obstacleScratch);
       let blocked = false;
       for (const item of hits) {
-        if (resolveCircleObstacle({ x: cx, y: cy, r: def.radius + 6 }, item.obstacle) !== null) {
+        if (resolveCircleObstacle({ x: cx, y: cy, r: entityRadius + 6 }, item.obstacle) !== null) {
           blocked = true;
           break;
         }
@@ -1214,7 +1389,14 @@ export class GameSimulation {
       }
     }
 
-    this.spawnZombie(archetype, spawnX, spawnY);
+    return { x: spawnX, y: spawnY };
+  }
+
+  private spawnWaveZombie(): void {
+    const archetype = this.pickWaveArchetype();
+    const def = ZOMBIE_DEFS[archetype];
+    const pos = this.findClearWaveSpawnPosition(def.radius);
+    this.spawnZombie(archetype, pos.x, pos.y);
   }
 
   private computeSpawnPosition(index: number): { x: number; y: number } {
@@ -1644,6 +1826,10 @@ export class GameSimulation {
       killer.kills += 1;
     }
 
+    if (zombie.isBoss && this.pendingBeams.length > 0) {
+      this.pendingBeams = this.pendingBeams.filter((b) => b.bossId !== zombie.id);
+    }
+
     if (this.config.mode === 'coop') {
       this.comboTimerSec = COOP_COMBO_DECAY_SEC;
       this.comboKills += 1;
@@ -1654,6 +1840,11 @@ export class GameSimulation {
       this.teamScore += Math.round(
         zombie.scorePoints * this.comboMultiplier * this.difficultyMods.coopScoreMultiplier,
       );
+      if (zombie.isBoss) {
+        this.teamScore += Math.round(
+          this.wave * 1500 * this.difficultyMods.coopScoreMultiplier,
+        );
+      }
     }
 
     this.events.push({

@@ -1,7 +1,9 @@
 import {
+  BOSS_DEFS,
   DIFFICULTY_PRESETS,
   MAX_PLAYERS_PER_ROOM,
   STARTER_WEAPONS,
+  isBossArchetype,
 } from '@openoutburst/shared';
 import type {
   Difficulty,
@@ -11,6 +13,12 @@ import type {
   SnapshotPlayer,
   WaveState,
 } from '@openoutburst/shared';
+import {
+  Minimap,
+  type MinimapMapData,
+  type MinimapPlayer,
+  type MinimapZombie,
+} from './Minimap';
 
 export interface HudCallbacks {
   onRematch?: () => void;
@@ -75,6 +83,17 @@ export class HudUI {
   private scoreValEl!: HTMLElement;
   private comboBadgeEl!: HTMLElement;
 
+  // Boss health bar refs
+  private bossBarEl!: HTMLElement;
+  private bossTitleEl!: HTMLElement;
+  private bossNameEl!: HTMLElement;
+  private bossPhaseEl!: HTMLElement;
+  private bossHpTextEl!: HTMLElement;
+  private bossHpFillEl!: HTMLElement;
+
+  // Top-right minimap
+  private minimap!: Minimap;
+
   // Center-bottom status alert banner
   private statusBannerEl!: HTMLElement;
 
@@ -110,6 +129,7 @@ export class HudUI {
     this.setHost(meta.isHost);
     this.graceBanner.classList.add('is-hidden');
     this.coopPill.classList.add('is-hidden');
+    this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
     this.hideMatchOver();
     this.hudEl.classList.remove('is-hidden');
@@ -119,8 +139,21 @@ export class HudUI {
     this.hudEl.classList.add('is-hidden');
     this.graceBanner.classList.add('is-hidden');
     this.coopPill.classList.add('is-hidden');
+    this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
     this.hideMatchOver();
+  }
+
+  loadMinimap(map: MinimapMapData): void {
+    this.minimap.loadMap(map);
+  }
+
+  updateMinimap(
+    players: readonly MinimapPlayer[],
+    zombies: readonly MinimapZombie[],
+    localPlayerId: string,
+  ): void {
+    this.minimap.render({ players, zombies, localPlayerId });
   }
 
   setHost(isHost: boolean): void {
@@ -171,8 +204,33 @@ export class HudUI {
       } else {
         this.comboBadgeEl.classList.add('is-hidden');
       }
+
+      if (meta.wave.bossName) {
+        const bossTitle =
+          meta.wave.bossArchetype && isBossArchetype(meta.wave.bossArchetype)
+            ? BOSS_DEFS[meta.wave.bossArchetype].title
+            : 'APEX THREAT';
+        const isPhase2 = meta.wave.bossPhase === 2;
+        const bossMaxHp = Math.max(1, Math.round(meta.wave.bossMaxHp ?? 1));
+        const bossHp = Math.max(0, Math.round(meta.wave.bossHp ?? bossMaxHp));
+        const hpPct = Math.max(0, Math.min(100, (bossHp / bossMaxHp) * 100));
+
+        this.bossTitleEl.textContent = bossTitle;
+        this.bossNameEl.textContent = meta.wave.bossName.toUpperCase();
+        this.bossPhaseEl.textContent = isPhase2 ? 'PHASE II // ENRAGED' : 'PHASE I';
+        this.bossHpTextEl.textContent = `${bossHp.toLocaleString('en-US')} / ${bossMaxHp.toLocaleString('en-US')}`;
+        this.bossHpFillEl.style.width = `${hpPct.toFixed(1)}%`;
+
+        this.bossBarEl.classList.toggle('is-phase-2', isPhase2);
+        this.bossPhaseEl.classList.toggle('is-phase-2', isPhase2);
+        this.bossHpFillEl.classList.toggle('is-phase-2', isPhase2);
+        this.bossBarEl.classList.remove('is-hidden');
+      } else {
+        this.bossBarEl.classList.add('is-hidden');
+      }
     } else {
       this.coopPill.classList.add('is-hidden');
+      this.bossBarEl.classList.add('is-hidden');
     }
 
     // Center-bottom downed / spectating alert banner
@@ -504,9 +562,50 @@ export class HudUI {
     this.coopPill.appendChild(this.scoreValEl);
     this.coopPill.appendChild(this.comboBadgeEl);
 
+    // Top-center Boss Health Bar (right below Co-op Wave/Score pill)
+    this.bossBarEl = el('div', 'hud-boss-bar is-hidden');
+    this.bossBarEl.id = 'hud-boss-bar';
+
+    const bossHeader = el('div', 'hud-boss-header');
+    const bossTitleGroup = el('div', 'hud-boss-title-group');
+    this.bossTitleEl = el('span', 'hud-boss-title', 'SWARM MATRIARCH');
+    this.bossNameEl = el('span', 'hud-boss-name', 'THE BROODMOTHER');
+    bossTitleGroup.appendChild(this.bossTitleEl);
+    bossTitleGroup.appendChild(this.bossNameEl);
+
+    const bossMetaGroup = el('div', 'hud-boss-meta-group');
+    this.bossPhaseEl = el('span', 'hud-boss-phase', 'PHASE I');
+    this.bossHpTextEl = el('span', 'hud-boss-hp-text', '1,800 / 1,800');
+    bossMetaGroup.appendChild(this.bossPhaseEl);
+    bossMetaGroup.appendChild(this.bossHpTextEl);
+
+    bossHeader.appendChild(bossTitleGroup);
+    bossHeader.appendChild(bossMetaGroup);
+
+    const bossTrack = el('div', 'hud-boss-track');
+    this.bossHpFillEl = el('div', 'hud-boss-fill');
+    const bossSegments = el('div', 'hud-boss-segments');
+    bossTrack.appendChild(this.bossHpFillEl);
+    bossTrack.appendChild(bossSegments);
+
+    this.bossBarEl.appendChild(bossHeader);
+    this.bossBarEl.appendChild(bossTrack);
+
     this.graceBanner = el('div', 'hud-grace-banner is-hidden', 'PVP GRACE PERIOD: 20s');
     topCenter.appendChild(this.coopPill);
+    topCenter.appendChild(this.bossBarEl);
     topCenter.appendChild(this.graceBanner);
+
+    // Top-right tactical minimap
+    const minimapBox = el('div', 'hud-minimap');
+    minimapBox.id = 'hud-minimap';
+    const minimapHeader = el('div', 'hud-minimap-header');
+    minimapHeader.appendChild(el('span', 'hud-minimap-label', 'RADAR'));
+    minimapHeader.appendChild(el('span', 'hud-minimap-dot'));
+    const minimapMount = el('div', 'hud-minimap-mount');
+    this.minimap = new Minimap(minimapMount);
+    minimapBox.appendChild(minimapHeader);
+    minimapBox.appendChild(minimapMount);
 
     // Center-bottom status alert banner (Downed / Spectating)
     this.statusBannerEl = el('div', 'hud-status-banner is-hidden');
@@ -570,6 +669,7 @@ export class HudUI {
 
     this.hudEl.appendChild(topLeft);
     this.hudEl.appendChild(topCenter);
+    this.hudEl.appendChild(minimapBox);
     this.hudEl.appendChild(this.statusBannerEl);
     this.hudEl.appendChild(bottomLeft);
     this.hudEl.appendChild(bottomRight);

@@ -20,6 +20,7 @@ import {
   type SnapshotPlayer,
   type SnapshotZombie,
   type Vec2,
+  type WaveState,
 } from '@openoutburst/shared';
 import type { HudUI } from '../ui/HudUI';
 import type { NetworkClient } from '../net/NetworkClient';
@@ -87,6 +88,8 @@ export class GameClient {
   private latencyMs = 0;
   private hasAuthoritativeSpawn = false;
   private latestLocalSnapshot: SnapshotPlayer | null = null;
+  private latestWave: WaveState | null = null;
+  private minimapTimerSec = 0;
 
   private predictedState: PlayerMoveState = this.createEmptyMoveState();
   private prevPredictedPos: Vec2 = { x: WORLD_SIZE * 0.5, y: WORLD_SIZE * 0.5 };
@@ -127,6 +130,10 @@ export class GameClient {
 
     this.hasAuthoritativeSpawn = false;
     this.latestLocalSnapshot = null;
+    this.latestWave = null;
+    this.minimapTimerSec = 0;
+    this.latestWave = null;
+    this.minimapTimerSec = 0.05;
     this.predictedState = this.createEmptyMoveState();
     this.prevPredictedPos = { x: msg.worldSize * 0.5, y: msg.worldSize * 0.5 };
     this.visualOffset = { x: 0, y: 0 };
@@ -143,6 +150,11 @@ export class GameClient {
 
     this.renderer.clearDynamicEntities();
     this.renderer.loadMap({
+      worldSize: msg.worldSize,
+      obstacles: msg.obstacles,
+      hazards: msg.hazards,
+    });
+    this.hud.loadMinimap({
       worldSize: msg.worldSize,
       obstacles: msg.obstacles,
       hazards: msg.hazards,
@@ -173,6 +185,8 @@ export class GameClient {
     this.matchEnded = false;
     this.hasAuthoritativeSpawn = false;
     this.latestLocalSnapshot = null;
+    this.latestWave = null;
+    this.minimapTimerSec = 0;
     this.pendingInputs = [];
     this.snapshotBuffer = [];
     this.pressedKeys.clear();
@@ -200,6 +214,8 @@ export class GameClient {
     if (this.snapshotBuffer.length > SNAPSHOT_BUFFER_SIZE) {
       this.snapshotBuffer.shift();
     }
+
+    this.latestWave = snapshot.wave ?? null;
 
     let authPlayer: SnapshotPlayer | null = null;
     for (const p of snapshot.players) {
@@ -394,6 +410,12 @@ export class GameClient {
     const renderBullets = this.buildRenderBullets();
     const latestEntry = this.snapshotBuffer[this.snapshotBuffer.length - 1];
     const tempHazards = latestEntry?.snapshot.tempHazards ?? [];
+
+    this.minimapTimerSec += safeDt;
+    if (this.minimapTimerSec >= 0.05) {
+      this.minimapTimerSec = 0;
+      this.hud.updateMinimap(renderPlayers, renderZombies, this.localPlayerId);
+    }
 
     let cameraTarget: Vec2 | null = null;
     if (this.latestLocalSnapshot?.lifeState === 'spectating') {
@@ -653,6 +675,7 @@ export class GameClient {
           archetype: z1.archetype,
           isBoss: z1.isBoss,
           isMiniBoss: z1.isMiniBoss,
+          bossPhase: z1.isBoss ? this.latestWave?.bossPhase : undefined,
           x,
           y,
           angle,
@@ -671,6 +694,7 @@ export class GameClient {
         archetype: z.archetype,
         isBoss: z.isBoss,
         isMiniBoss: z.isMiniBoss,
+        bossPhase: z.isBoss ? this.latestWave?.bossPhase : undefined,
         x: z.x,
         y: z.y,
         angle: z.angle,
