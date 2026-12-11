@@ -1,84 +1,164 @@
 # OpenOutburst
 
-> Top-down multiplayer roguelike bullet-hell zombie shooter featuring **Co-op High-Score** and **PvPvE Battle Royale** modes, built with TypeScript, PixiJS v8, WebSockets, and SQLite.
+> A fast-paced, browser-based **top-down multiplayer roguelike bullet-hell zombie shooter** with **Co-op High-Score** and **PvPvE Battle Royale** modes — built with TypeScript, PixiJS v8 (WebGL), WebSockets, and SQLite.
 
-## Highlights
+Zero downloads, zero accounts, zero external asset packs. Spin up a room, share a 5-character invite link (`?room=CODE`), pick a starter weapon, weave through neon bullet curtains, evolve your build mid-combat, and fight for the top of the persistent leaderboards.
 
-- **Two Game Modes, One Authoritative Engine:**
-  - **Co-op High Score (1–12 players):** Escalating zombie waves, 8-second breathers, teammate revives, Mini-Bosses every 3rd wave, and Multi-Phase Bullet-Hell Bosses every 5th wave.
-  - **Battle Royale PvPvE (2–12 combatants):** Optional server-side AI bots (`0–11`), 20-second PvP grace period, shrinking toxic storm ring, zombie escalation, and kill-bounty loot piñatas.
-- **4 Starter Weapons + 4 Evolutions:**
-  - **Pulse AR** → **Ricochet Minigun**
-  - **Breacher Shotgun** → **Hellfire Dragon's Breath**
-  - **Rail Lance** → **Storm-Chain Railgun**
-  - **Cryo-Plasma Thrower** → **Bio-Nova Projector**
-- **7 Zombie Archetypes & 3 Multi-Phase Bosses:**
-  - Shambler, Sprinter, Juggernaut Brute, Acid Spitter, Bloater, Mortar Husk, and Necro-Lich.
-  - **The Broodmother**, **Siege Behemoth**, and **Plague Archon**.
-- **Non-Blocking Roguelike Upgrades:** Level-up drafts push 3 weighted cards to a live queue without pausing multiplayer matches (`1` / `2` / `3` or click).
-- **Contested Supply Drops:** Telegraphed drop zones that grant weapon evolutions (at Lv 4+) or guaranteed Epic/Legendary upgrade rolls + healing.
-- **Zero External Asset Dependencies:** Procedural Dark Biohazard Neon-Tactical sprites in PixiJS v8 (WebGL) and synthesized Web Audio API SFX.
-- **Persistent SQLite Leaderboards:** Parameterized `better-sqlite3` (WAL mode) persistence for Co-op high scores and Battle Royale survivor stats.
+---
 
-## Architecture
+## What the Game Is
 
-OpenOutburst is structured as an npm-workspaces TypeScript monorepo:
+OpenOutburst blends **Vampire Survivors–style roguelike buildcrafting**, **twin-stick bullet-hell dodging**, and **instant drop-in multiplayer** across two distinct modes powered by a single authoritative engine:
+
+### Game Modes
+- **Co-op High-Score (1–12 players):**
+  - Survive escalating zombie waves separated by **8-second breathers** (which magnetically pull remaining XP gems across the arena).
+  - **Team Revives:** Falling to `0 HP` puts you into a 20-second *Downed* crawl state; teammates can stand inside your revive ring for 3 seconds to bring you back with a brief shield.
+  - **Mini-Bosses** spawn every 3rd wave, and **Multi-Phase Bullet-Hell Bosses** arrive every 5th wave (scaling with squad size and chosen difficulty: *Normal*, *Hard*, or *Nightmare*).
+  - Late-joining friends can hop straight into an active Co-op match between waves.
+- **Battle Royale PvPvE (2–12 combatants):**
+  - Drop solo against **0–11 server-side AI bots** (`[BOT] Viper`, `[BOT] Rook`, etc.) or battle friends across a **3000×3000** arena.
+  - Starts with a **20-second PvP Grace Period** so everyone can farm early zombie XP and pick upgrades before PvP goes live.
+  - A **5-phase Shrinking Toxic Storm** forces combatants inward while zombies escalate from Shamblers to Spitters, Brutes, Necro-Liches, and final-ring elites.
+  - Eliminating a rival triggers a **Kill-Bounty Loot Piñata** (XP fountain + Medkit + instant Upgrade Orb). Last survivor standing claims Victory Royale.
+
+### Arsenal & Weapon Evolutions
+Choose one of 4 starter weapons in the lobby, level it to **Lv 4+**, and capture a **Contested Supply Drop** to unlock its bullet-hell evolution:
+
+| Starter Weapon | Playstyle | Supply Drop Evolution |
+|---|---|---|
+| **Pulse AR** | Balanced rapid-fire rifle | **Ricochet Minigun** — blazing fire rate with wall-bouncing rounds |
+| **Breacher Shotgun** | Heavy close-range pellet blast | **Hellfire Dragon's Breath** — wide incendiary fan leaving fiery burn pools |
+| **Rail Lance** | High-velocity piercing beam | **Storm-Chain Railgun** — massive pierce + 4-target chain-lightning arcs |
+| **Cryo-Plasma Thrower** | Crowd-slowing plasma stream | **Bio-Nova Projector** — dense cryo orbs that detonate into 6-shard frost rings |
+
+### Non-Blocking Roguelike Buildcrafting
+Leveling up **never pauses** a live multiplayer match. Each level pushes 3 weighted upgrade cards to your live bottom-center dock — tap `1`, `2`, or `3` (or click) while dodging:
+- **Weapon Modifiers:** Multishot, Ricochet, Piercing, Explosive Rounds, Homing Guidance, Split-Shot, and Overclocked Crits.
+- **Auto-Firing Sub-Weapons (up to 3 slots, Lv 1–4):** Orbiting Sawblades, Auto-Turret Drone, Pulse Nova, and Toxic Mortar Pod.
+- **Survival & Utility:** Stim Pack, Adrenaline Boots, Phase Thrusters, Graviton Magnet, and regenerating Nano-Shield.
+
+### Zombie Roster & Multi-Phase Bosses
+- **7 Zombie Archetypes:** *Shambler* (swarm fodder), *Sprinter* (velocity-flanking rusher), *Juggernaut Brute* (telegraphed bull-charge tank), *Acid Spitter* (ranged lime bullet fans), *Bloater* (explodes into radial bullet ring + toxic puddle), *Mortar Husk* (telegraphed artillery strikes), and *Necro-Lich* (rotating violet bullet spirals + minion summons).
+- **3 Multi-Phase Bosses** (enter enraged Phase 2 below 50% HP):
+  1. **The Broodmother** — counter-rotating acid spirals, Bloater spawns, and sweeping fans.
+  2. **Siege Behemoth** — triple-telegraphed arena charges, shockwave bullet rings, and mortar barrages.
+  3. **Plague Archon** — telegraphed blink teleports, geometric concentric rings with safe gaps, and twin sweeping plasma beams.
+
+---
+
+## How It Works
+
+### Monorepo Architecture
+
+OpenOutburst is a strict TypeScript npm-workspaces monorepo with a single source of truth for gameplay rules and math:
 
 ```text
 openoutburst/
 ├── packages/
-│   ├── shared/   # Wire protocol, weapon/upgrade/zombie/boss tables, seeded map gen, collision math, spatial hash grid
-│   ├── server/   # Authoritative 30Hz Node.js + ws server, Co-op & BR state machines, AI bots, Express API, SQLite
-│   └── client/   # Vite + PixiJS v8 WebGL renderer, client prediction & interpolation, Web Audio synth, DOM HUD/Lobby
-├── Dockerfile    # Multi-stage single-container production build
-├── fly.toml      # Fly.io deployment config with /data volume mount
-└── render.yaml   # Render Blueprint with persistent /data disk
+│   ├── shared/        # Zero-DOM / zero-Node shared engine: wire protocol, weapon/upgrade/zombie/boss tables,
+│   │                  # seeded Mulberry32 map generator, circle/AABB collisions, spatial hash grid, player movement
+│   ├── server/        # Authoritative 30Hz Node.js + ws simulation, RoomManager, Co-op & BR controllers,
+│   │                  # AI bot steering, WS rate limiter, Express REST API, better-sqlite3 persistence
+│   └── client/        # Vite + PixiJS v8 WebGL renderer, pre-baked procedural SpriteAtlas, client prediction
+│                      # & interpolation, procedural Web Audio API synthesizer, HTML/CSS HUD & overlays
+├── e2e/               # Playwright end-to-end smoke & multi-client tests
+├── Dockerfile         # Multi-stage single-container production build
+├── fly.toml           # Fly.io deployment config with /data SQLite volume mount
+└── render.yaml        # Render Blueprint with persistent /data disk
 ```
 
-In production (`NODE_ENV=production`), `packages/server` serves both the WebSocket endpoint (`/ws`), REST API (`/health`, `/api/leaderboard/coop`, `/api/leaderboard/br`), and the built `packages/client/dist` static bundle on a single port.
+### Key Technical Systems
 
-## Quick Start (Local Development)
+1. **Authoritative 30Hz Server & Responsive Netcode:**
+   - The server simulates all combat, HP, damage, XP, upgrade validation, supply drops, storm DPS, and AI bots at a fixed **30Hz (`FIXED_DT = 1/30s`)** tick.
+   - Clients run **client-side movement prediction** using the exact same `stepPlayerMovement()` function from `@openoutburst/shared` and smoothly reconcile against authoritative server snapshots, while remote players and zombies are rendered through an **80ms interpolation buffer**.
+   - Static arena geometry is generated deterministically from a numeric `seed` (`Mulberry32` PRNG) so client visuals and server physics match 1:1 without streaming map geometry every tick.
+   - Every WebSocket connection is guarded by a `16KB` `maxPayload` cap, strict numeric/schema validation, XSS nickname sanitization, and a per-socket token-bucket rate limiter.
+
+2. **Spatial-Hashed Performance:**
+   - Broad-phase queries for players, zombies, obstacles, XP gems, pickups, and bot bullet-dodging all use a `128px`-cell `SpatialHashGrid` — avoiding `O(N × M)` loops.
+   - The headless stress benchmark (`12 combatants + 150+ zombies + 800+ projectiles` over 300 ticks) averages **~2.5ms per tick** against the `33.3ms` budget.
+
+3. **Bullet-Hell Readability & Zero-Asset Visuals/Audio:**
+   - **Forgiving Hitbox:** The player's damage hitbox (`r = 12px`, visible as a subtle core indicator) is intentionally smaller than the `18px` visual sprite for fair bullet weaving.
+   - **Strict Color Separation:** Own/ally projectiles are cyan/amber/electric blue; enemy PvP bullets in Battle Royale are neon crimson (`#ff2a6d`) with white cores; zombie projectiles are toxic lime (`#4ade80`) and necro violet (`#c084fc`) with bright white cores. Heavy attacks always show ground telegraphs before dealing damage.
+   - **Procedural Sprites & Pooling:** `SpriteAtlas` bakes high-DPI Canvas2D textures into PixiJS v8 GPU textures once at startup. Bullets, XP orbs, shell casings, damage numbers, sparks, and a **250-cap fading decal ring buffer** are pre-allocated and pooled to avoid per-frame GC stalls.
+   - **Procedural Web Audio:** `AudioEngine` synthesizes pitch-jittered gunshots for all 8 weapons, hits, crits, explosions, sirens, and UI chimes directly via Web Audio API oscillators and noise buffers (with volume/mute persisted in `localStorage`).
+
+4. **SQLite Persistence & Production Serving:**
+   - Match results persist automatically to SQLite (`better-sqlite3` in WAL mode, parameterized queries only) across `coop_scores` and `br_stats` tables.
+   - HTTP endpoints: `GET /health`, `GET /api/leaderboard/coop?difficulty=all&limit=25`, `GET /api/leaderboard/br?limit=25`.
+   - In production (`NODE_ENV=production`), `packages/server` serves the built `packages/client/dist` SPA, REST API, and `/ws` WebSocket endpoint on a single port.
+
+---
+
+## How to Set It Up
 
 ### Prerequisites
-
 - **Node.js 20+** (Node 22 LTS recommended) and **npm**
-- C/C++ build tools if `better-sqlite3` needs to compile a native binary (`python3`, `make`, `g++`)
+- Native build tools (`python3`, `make`, `g++`) if `better-sqlite3` compiles from source on your platform
 
-### Run Locally
+### 1. Clone & Install
 
 ```bash
+git clone <your-repo-url> openoutburst
+cd openoutburst
 npm install
+```
+
+### 2. Start Local Development
+
+```bash
 npm run dev
 ```
 
-Then open [http://localhost:5173](http://localhost:5173) in your browser. Vite proxies `/api`, `/health`, and `/ws` to the authoritative server on port `3000`.
+This builds `@openoutburst/shared` once and runs three watched processes concurrently:
+- **Shared library** (`tsc -w`)
+- **Game server** (`tsx watch` on `http://localhost:3000` and `ws://localhost:3000/ws`)
+- **Client dev server** (Vite on `http://localhost:5173`, proxying `/ws`, `/api`, and `/health` to port `3000`)
 
-## Standard Commands
+Open **[http://localhost:5173](http://localhost:5173)** in your browser:
+- **Solo play:** Click **Create Room** (Co-op solo, or switch to **Battle Royale** which defaults to 7 AI bots) and hit **Start Match**.
+- **Local multiplayer test:** Click **Copy Invite Link** in the lobby and open that `http://localhost:5173/?room=CODE` URL in a second browser tab or window.
 
-| Command | Description |
+### 3. Build, Test & Verify
+
+| Command | What It Does |
 |---|---|
-| `npm run dev` | Build `@openoutburst/shared`, then watch/run `shared`, `server` (`tsx watch`), and `client` (`vite`) concurrently |
-| `npm run build` | Compile `packages/shared`, compile `packages/server`, and bundle `packages/client` |
-| `npm run typecheck` | Run `tsc --noEmit` across all three workspaces |
-| `npm test` | Run Vitest unit and simulation tests |
-| `npm run test:e2e` | Run Playwright smoke / multi-client tests |
+| `npm run dev` | Run `shared`, `server`, and `client` in watched dev mode |
+| `npm run build` | Production build (`shared` → `server` → `client`) |
+| `npm run typecheck` | Strict `tsc --noEmit` across all three packages |
+| `npm test` | Run all Vitest unit, simulation, rate-limiter, SQLite, and 300-tick stress tests |
+| `npm run test:e2e` | Run Playwright E2E tests against the production server bundle |
+
+> **First-time Playwright setup:** Before running `npm run test:e2e` on a fresh machine, build the project and download Playwright's headless Chromium browser once:
+> ```bash
+> npm run build
+> npx playwright install chromium
+> npm run test:e2e
+> ```
+
+---
 
 ## Controls
 
 | Input | Action |
 |---|---|
-| `W A S D` / Arrow Keys | Move (8-directional) |
+| `W A S D` / Arrow Keys | 8-directional movement |
 | `Mouse` + Hold `Left Click` | Aim & fire primary weapon |
-| `Space` / `Shift` | Dash with brief invulnerability frames (i-frames) |
-| `1` / `2` / `3` | Pick queued roguelike upgrade card (or click card) |
-| `Tab` | Hold to view live scoreboard |
-| `Esc` | Toggle audio / settings overlay |
+| `Space` / `Shift` | Tactical dash with brief invulnerability frames (i-frames) |
+| `1` / `2` / `3` | Pick queued roguelike upgrade card (or click the card) |
+| `Tab` | Hold to inspect live match scoreboard |
+| `Esc` | Toggle non-pausing audio & controls overlay |
+
+---
 
 ## Production Deployment
 
-### Docker
+### Docker (Single Container)
 
-Build and run the self-contained production image with a persistent volume for SQLite:
+Build and run the self-contained multi-stage image with a persistent volume for the SQLite leaderboard database:
 
 ```bash
 docker build -t openoutburst .
@@ -89,11 +169,11 @@ docker run -d \
   openoutburst
 ```
 
-Verify health at `http://localhost:3000/health`.
+Open `http://localhost:3000` (and check health at `http://localhost:3000/health`).
 
 ### Fly.io (1-Command Deploy)
 
-`fly.toml` is preconfigured for a single-machine deployment with a persistent `/data` volume (required for single-node SQLite leaderboard persistence and room state) and `/health` HTTP checks:
+[fly.toml](fly.toml) is preconfigured for a single-machine deployment with a persistent `/data` SQLite volume and `/health` HTTP checks:
 
 ```bash
 fly launch --no-deploy
@@ -101,20 +181,20 @@ fly volumes create openoutburst_data --size 1 --region iad
 fly deploy
 ```
 
-> **Note:** Keep `min_machines_running = 1` and a single Fly machine/volume attached so SQLite WAL writes and in-memory room codes stay on one instance.
+> Keep `min_machines_running = 1` with a single Fly machine/volume attached so SQLite WAL writes and in-memory rooms remain on one node.
 
 ### Render
 
-`render.yaml` defines a Render Blueprint using the root `Dockerfile`, `healthCheckPath: /health`, and a 1 GB persistent disk mounted at `/data`:
+[render.yaml](render.yaml) provides a ready-to-use Render Blueprint (Docker runtime, `/health` check, and a 1 GB persistent disk at `/data`):
 
-1. Push this repository to GitHub/GitLab.
-2. In the Render dashboard, select **New → Blueprint** and connect the repository.
-3. Render provisions the `openoutburst` Docker web service with `NODE_ENV=production`, `DB_PATH=/data/openoutburst.db`, and the `/data` disk automatically.
+1. Push the repository to GitHub or GitLab.
+2. In the Render dashboard, choose **New → Blueprint** and select the repo.
+3. Render automatically builds the `Dockerfile` and mounts `/data` with `NODE_ENV=production` and `DB_PATH=/data/openoutburst.db`.
 
-## Environment Variables
+### Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
-| `PORT` | `3000` | HTTP and WebSocket (`/ws`) server port |
+| `PORT` | `3000` | HTTP + WebSocket (`/ws`) listening port |
 | `DB_PATH` | `./data/openoutburst.db` | SQLite database file path (`/data/openoutburst.db` in containers) |
-| `NODE_ENV` | `development` | Set to `production` to serve `packages/client/dist` from the Express server |
+| `NODE_ENV` | `development` | Set to `production` to serve `packages/client/dist` directly from Express |
