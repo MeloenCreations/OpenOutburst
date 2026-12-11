@@ -12,9 +12,10 @@
     "typecheck": "npm run typecheck -w @openoutburst/shared && npm run typecheck -w @openoutburst/server && npm run typecheck -w @openoutburst/client",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "echo \"Playwright E2E tests will be added in Phase 5 (Milestone 5.2)\""
+    "test:e2e": "playwright test"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "concurrently": "^9.1.2",
     "typescript": "^5.8.2",
     "vitest": "^3.1.1"

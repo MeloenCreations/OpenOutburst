@@ -16,6 +16,7 @@ import {
 } from '@openoutburst/shared';
 import { LeaderboardDatabase } from './db/Database.js';
 import { RoomManager, type RoomConnection } from './room/RoomManager.js';
+import { WsRateLimiter } from './security/WsRateLimiter.js';
 
 export interface ServerAppOptions {
   dbPath?: string;
@@ -30,6 +31,7 @@ export interface ServerApp {
 }
 
 const DEFAULT_PREVIEW_SEED = 1337;
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
 
 function sendWsMessage(socket: WebSocket, message: ServerMessage): void {
   if (socket.readyState === WebSocket.OPEN) {
@@ -56,7 +58,7 @@ function parseClientMessage(raw: RawData): ClientMessage | null {
     return null;
   }
 
-  if (typeof parsed !== 'object' || parsed === null) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return null;
   }
 
@@ -70,7 +72,13 @@ function parseClientMessage(raw: RawData): ClientMessage | null {
 
 export function createServerApp(options: ServerAppOptions = {}): ServerApp {
   const app = express();
-  app.use(express.json());
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+  app.use(express.json({ limit: '16kb' }));
 
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? './data/openoutburst.db';
   const db = new LeaderboardDatabase(dbPath);
@@ -132,10 +140,16 @@ export function createServerApp(options: ServerAppOptions = {}): ServerApp {
   }
 
   const server = createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+  });
 
   wss.on('connection', (socket: WebSocket) => {
     const connId = randomUUID();
+    const rateLimiter = new WsRateLimiter();
+    let cleanedUp = false;
     const conn: RoomConnection = {
       id: connId,
       send: (message: ServerMessage) => {
@@ -143,7 +157,34 @@ export function createServerApp(options: ServerAppOptions = {}): ServerApp {
       },
     };
 
-    socket.on('message', (data: RawData) => {
+    const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      socket.off('message', onMessage);
+      socket.off('close', onClose);
+      socket.off('error', onError);
+      roomManager.handleDisconnect(connId);
+    };
+
+    const onMessage = (data: RawData): void => {
+      if (cleanedUp) return;
+
+      const limit = rateLimiter.consume();
+      if (!limit.allowed) {
+        if (limit.shouldWarn) {
+          conn.send({
+            type: 'error',
+            code: 'RATE_LIMITED',
+            message: 'Too many messages. Slow down.',
+          });
+        }
+        if (limit.shouldDisconnect) {
+          socket.off('message', onMessage);
+          socket.close(1008, 'Rate limit exceeded');
+        }
+        return;
+      }
+
       const msg = parseClientMessage(data);
       if (!msg) {
         conn.send({
@@ -155,11 +196,19 @@ export function createServerApp(options: ServerAppOptions = {}): ServerApp {
       }
 
       roomManager.handleMessage(conn, msg);
-    });
+    };
 
-    socket.on('close', () => {
-      roomManager.handleDisconnect(connId);
-    });
+    const onClose = (): void => {
+      cleanup();
+    };
+
+    const onError = (): void => {
+      cleanup();
+    };
+
+    socket.on('message', onMessage);
+    socket.on('close', onClose);
+    socket.on('error', onError);
   });
 
   wss.on('close', () => {

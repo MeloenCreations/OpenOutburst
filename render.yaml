@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: openoutburst
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_PATH
+        value: /data/openoutburst.db
+    disk:
+      name: openoutburst-data
+      mountPath: /data
+      sizeGB: 1

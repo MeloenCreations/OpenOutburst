@@ -241,7 +241,7 @@ export const STARTER_WEAPONS: Record<WeaponId, StarterWeaponDefinition> = {
       name: 'Bio-Nova Projector',
       summary: 'Dense cryo-plasma orbs that slow and detonate into mini bullet rings on hit.',
       profile: {
-        damage: 26,
+        damage: 38,
         fireRate: 7.0,
         pellets: 1,
         spreadRad: 0.16,

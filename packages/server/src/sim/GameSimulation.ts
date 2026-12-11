@@ -603,7 +603,11 @@ export class GameSimulation {
       return { ok: false, error: 'Player not found.' };
     }
 
-    if (optionIndex !== 0 && optionIndex !== 1 && optionIndex !== 2) {
+    if (
+      typeof optionIndex !== 'number' ||
+      !Number.isInteger(optionIndex) ||
+      (optionIndex !== 0 && optionIndex !== 1 && optionIndex !== 2)
+    ) {
       return { ok: false, error: 'Invalid upgrade option index.' };
     }
 
@@ -690,6 +694,70 @@ export class GameSimulation {
     return this.events;
   }
 
+  public getEntityCounts(): {
+    players: number;
+    zombies: number;
+    bullets: number;
+    xpOrbs: number;
+    pickups: number;
+    tempHazards: number;
+    events: number;
+  } {
+    return {
+      players: this.players.size,
+      zombies: this.zombies.size,
+      bullets: this.bullets.length,
+      xpOrbs: this.xpOrbs.size,
+      pickups: this.pickups.size,
+      tempHazards: this.tempHazards.length,
+      events: this.events.length,
+    };
+  }
+
+  public spawnStressProjectile(spec: {
+    ownerId: string;
+    faction: ProjectileFaction;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    radius?: number;
+    damage?: number;
+    color?: number;
+    range?: number;
+    pierceRemaining?: number;
+    ricochetRemaining?: number;
+  }): void {
+    const bullet: SimProjectile = {
+      id: this.nextBulletId++,
+      ownerId: spec.ownerId,
+      faction: spec.faction,
+      x: clamp(spec.x, 4, this.map.worldSize - 4),
+      y: clamp(spec.y, 4, this.map.worldSize - 4),
+      vx: spec.vx,
+      vy: spec.vy,
+      radius: spec.radius ?? 5,
+      damage: spec.damage ?? 12,
+      color: spec.color ?? COLORS.playerCyan,
+      remainingRange: spec.range ?? 900,
+      pierceRemaining: spec.pierceRemaining ?? 0,
+      ricochetRemaining: spec.ricochetRemaining ?? 1,
+      knockback: 0,
+      slowFactor: 1.0,
+      slowDurationSec: 0,
+      hitTargetIds: new Set<string>(),
+      homingStacks: 0,
+      explosiveStacks: 0,
+      splitStacks: 0,
+      critStacks: 0,
+      isSplitChild: false,
+      isNovaChild: false,
+    };
+    if (!this.checkObstacleHit(bullet)) {
+      this.bullets.push(bullet);
+    }
+  }
+
   public getWaveState(): WaveState {
     const state: WaveState = {
       wave: this.wave,
@@ -731,7 +799,7 @@ export class GameSimulation {
 
   public setPlayerPosition(id: string, x: number, y: number): void {
     const player = this.players.get(id);
-    if (!player) return;
+    if (!player || !Number.isFinite(x) || !Number.isFinite(y)) return;
     player.x = x;
     player.y = y;
     this.resolvePlayerObstaclesAndBounds(player);
@@ -943,16 +1011,25 @@ export class GameSimulation {
     if (!player) return;
 
     const q = player.queuedInput;
-    if (Number.isFinite(input.seq)) {
-      q.seq = input.seq;
+    if (typeof input.seq === 'number' && Number.isFinite(input.seq)) {
+      q.seq = Math.max(0, Math.trunc(input.seq));
     }
-    q.moveX = Number.isFinite(input.moveX) ? clamp(input.moveX, -1, 1) : 0;
-    q.moveY = Number.isFinite(input.moveY) ? clamp(input.moveY, -1, 1) : 0;
-    if (Number.isFinite(input.aimAngle)) {
-      q.aimAngle = input.aimAngle;
+    q.moveX =
+      typeof input.moveX === 'number' && Number.isFinite(input.moveX)
+        ? clamp(input.moveX, -1, 1)
+        : 0;
+    q.moveY =
+      typeof input.moveY === 'number' && Number.isFinite(input.moveY)
+        ? clamp(input.moveY, -1, 1)
+        : 0;
+    if (typeof input.aimAngle === 'number' && Number.isFinite(input.aimAngle)) {
+      q.aimAngle =
+        Math.abs(input.aimAngle) > 1e6
+          ? Math.atan2(Math.sin(input.aimAngle), Math.cos(input.aimAngle))
+          : input.aimAngle;
     }
-    q.firing = Boolean(input.firing);
-    q.dashPressed = q.dashPressed || Boolean(input.dashPressed);
+    q.firing = input.firing === true;
+    q.dashPressed = q.dashPressed || input.dashPressed === true;
   }
 
   public step(dt: number = FIXED_DT): void {

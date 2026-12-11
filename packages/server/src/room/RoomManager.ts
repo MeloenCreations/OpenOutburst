@@ -61,7 +61,8 @@ function clampBotCount(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) {
     return 0;
   }
-  return Math.max(0, Math.min(MAX_PLAYERS_PER_ROOM - 1, Math.trunc(raw)));
+  const clamped = Math.max(0, Math.min(MAX_PLAYERS_PER_ROOM - 1, Math.trunc(raw)));
+  return clamped === 0 ? 0 : clamped;
 }
 
 function defaultRoomCodeGenerator(): string {
@@ -125,7 +126,9 @@ export class RoomManager {
       case 'start_match': {
         const maybeSeed = (msg as { seed?: unknown }).seed;
         const seedOverride =
-          typeof maybeSeed === 'number' && Number.isFinite(maybeSeed)
+          process.env.NODE_ENV !== 'production' &&
+          typeof maybeSeed === 'number' &&
+          Number.isFinite(maybeSeed)
             ? Math.trunc(maybeSeed)
             : undefined;
         const maybeWave = (msg as { wave?: unknown }).wave;
@@ -357,7 +360,11 @@ export class RoomManager {
     }
 
     if (msg.ready !== undefined) {
-      player.ready = Boolean(msg.ready);
+      if (typeof msg.ready !== 'boolean') {
+        this.sendError(conn, 'INVALID_MESSAGE', 'Invalid ready flag.');
+        return;
+      }
+      player.ready = msg.ready;
     }
 
     if (msg.mode !== undefined) {
@@ -462,11 +469,35 @@ export class RoomManager {
       return;
     }
 
+    if (
+      typeof msg.seq !== 'number' ||
+      !Number.isFinite(msg.seq) ||
+      typeof msg.moveX !== 'number' ||
+      !Number.isFinite(msg.moveX) ||
+      typeof msg.moveY !== 'number' ||
+      !Number.isFinite(msg.moveY) ||
+      typeof msg.aimAngle !== 'number' ||
+      !Number.isFinite(msg.aimAngle) ||
+      typeof msg.firing !== 'boolean' ||
+      typeof msg.dashPressed !== 'boolean'
+    ) {
+      this.sendError(conn, 'INVALID_MESSAGE', 'Malformed input frame.');
+      return;
+    }
+
+    const seq = Math.max(0, Math.trunc(msg.seq));
+    const moveX = Math.max(-1, Math.min(1, msg.moveX));
+    const moveY = Math.max(-1, Math.min(1, msg.moveY));
+    const aimAngle =
+      Math.abs(msg.aimAngle) > 1e6
+        ? Math.atan2(Math.sin(msg.aimAngle), Math.cos(msg.aimAngle))
+        : msg.aimAngle;
+
     room.sim.queueInput(conn.id, {
-      seq: msg.seq,
-      moveX: msg.moveX,
-      moveY: msg.moveY,
-      aimAngle: msg.aimAngle,
+      seq,
+      moveX,
+      moveY,
+      aimAngle,
       firing: msg.firing,
       dashPressed: msg.dashPressed,
     });
@@ -479,6 +510,15 @@ export class RoomManager {
 
     if (room.phase !== 'playing' || !room.sim) {
       this.sendError(conn, 'INVALID_UPGRADE', 'Cannot pick upgrade outside an active match.');
+      return;
+    }
+
+    if (
+      typeof msg.optionIndex !== 'number' ||
+      !Number.isInteger(msg.optionIndex) ||
+      (msg.optionIndex !== 0 && msg.optionIndex !== 1 && msg.optionIndex !== 2)
+    ) {
+      this.sendError(conn, 'INVALID_UPGRADE', 'Invalid upgrade option index.');
       return;
     }
 

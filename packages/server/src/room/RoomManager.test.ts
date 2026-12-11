@@ -447,4 +447,101 @@ describe('RoomManager', () => {
     expect(pong!.t).toBe(12345);
     expect(typeof pong!.serverTime).toBe('number');
   });
+
+  it('sanitizes XSS/HTML payloads in nicknames and clamps botCount to 0..11', () => {
+    const mgr = createManager();
+    const host = createMockConnection('xss-host');
+
+    mgr.handleMessage(host, {
+      type: 'create_room',
+      nickname: '<script>alert(1)</script>"\'`&\u0000\u001f',
+      mode: 'br',
+      difficulty: 'normal',
+      botCount: 99,
+      weaponId: 'pulse_ar',
+    });
+
+    const state = host.lastOfType('room_state')!;
+    const nick = state.players[0]!.nickname;
+    expect(nick).not.toContain('<');
+    expect(nick).not.toContain('>');
+    expect(nick).not.toContain('"');
+    expect(nick).not.toContain("'");
+    expect(nick).not.toContain('`');
+    expect(nick).not.toContain('&');
+    expect(nick).not.toContain('<script>');
+    expect(nick.length).toBeLessThanOrEqual(MAX_NICKNAME_LENGTH);
+    expect(state.settings.botCount).toBe(11);
+
+    mgr.handleMessage(host, {
+      type: 'lobby_update',
+      botCount: -5,
+    });
+    expect(host.lastOfType('room_state')!.settings.botCount).toBe(0);
+
+    mgr.handleMessage(host, {
+      type: 'lobby_update',
+      botCount: Number.NaN,
+    });
+    expect(host.lastOfType('room_state')!.settings.botCount).toBe(0);
+  });
+
+  it('rejects malformed input frames and invalid upgrade indices without poisoning simulation state', () => {
+    const mgr = createManager(777);
+    const host = createMockConnection('h1');
+
+    mgr.handleMessage(host, {
+      type: 'create_room',
+      nickname: 'Validator',
+      mode: 'coop',
+      difficulty: 'normal',
+      botCount: 0,
+      weaponId: 'pulse_ar',
+    });
+    const code = host.lastOfType('room_state')!.roomCode;
+    mgr.handleMessage(host, { type: 'start_match' });
+    const room = mgr.getRoom(code)!;
+    const sim = room.sim!;
+    const player = sim.getPlayer('h1')!;
+
+    // Malformed NaN / Infinity / non-numeric input
+    mgr.handleMessage(host, {
+      type: 'input',
+      seq: Number.NaN,
+      moveX: Number.POSITIVE_INFINITY,
+      moveY: Number.NaN,
+      aimAngle: Number.NaN,
+      firing: 'true' as unknown as boolean,
+      dashPressed: 1 as unknown as boolean,
+    });
+    expect((host.lastOfType('error') as ErrorMessage).code).toBe('INVALID_MESSAGE');
+
+    // Out-of-range finite moveX/moveY should clamp safely to [-1, 1]
+    mgr.handleMessage(host, {
+      type: 'input',
+      seq: 2.9,
+      moveX: 50,
+      moveY: -50,
+      aimAngle: 0.5,
+      firing: false,
+      dashPressed: false,
+    });
+    sim.step(1 / TICK_RATE);
+
+    expect(Number.isFinite(player.x)).toBe(true);
+    expect(Number.isFinite(player.y)).toBe(true);
+    expect(Number.isFinite(player.aimAngle)).toBe(true);
+    expect(player.lastProcessedSeq).toBe(2);
+
+    // Grant an upgrade offer, then test invalid optionIndex values
+    sim.grantXp('h1', 100);
+    for (const badIdx of [-1, 3, 0.5, Number.NaN, '0'] as unknown[]) {
+      mgr.handleMessage(host, {
+        type: 'pick_upgrade',
+        optionIndex: badIdx as 0 | 1 | 2,
+      });
+      expect((host.lastOfType('error') as ErrorMessage).code).toBe('INVALID_UPGRADE');
+    }
+    expect(player.upgradeQueue).toHaveLength(1);
+  });
 });

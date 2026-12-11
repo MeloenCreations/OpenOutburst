@@ -4,15 +4,16 @@ import type { Difficulty, GameMode } from './types.js';
 export const ROOM_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
 /**
- * Sanitizes a user-supplied nickname: strips control chars & HTML angle brackets,
- * trims whitespace, limits length, and falls back to 'Survivor'.
+ * Sanitizes a user-supplied nickname: strips control chars & HTML/script-dangerous
+ * characters (`<`, `>`, `"`, `'`, `` ` ``, `&`), collapses whitespace, limits length,
+ * and falls back to 'Survivor'.
  */
 export function sanitizeNickname(raw: unknown): string {
   if (typeof raw !== 'string') {
     return 'Survivor';
   }
   const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f<>]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f<>"'`&]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, MAX_NICKNAME_LENGTH);
