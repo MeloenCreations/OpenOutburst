@@ -10,6 +10,7 @@ import { ArenaRenderer } from './game/ArenaRenderer';
 import { GameClient } from './game/GameClient';
 import { NetworkClient } from './net/NetworkClient';
 import { HudUI } from './ui/HudUI';
+import { LeaderboardModal } from './ui/LeaderboardModal';
 import { LobbyUI } from './ui/LobbyUI';
 
 const PREVIEW_SEED = 1337;
@@ -48,6 +49,7 @@ async function bootstrap(): Promise<void> {
   let lobbyUI!: LobbyUI;
   let hudUI!: HudUI;
   let gameClient!: GameClient;
+  const leaderboardModal = new LeaderboardModal();
 
   const leaveSession = (): void => {
     gameClient.stopMatch();
@@ -108,6 +110,9 @@ async function bootstrap(): Promise<void> {
     onLeaveLobby: () => {
       leaveSession();
     },
+    onOpenLeaderboards: () => {
+      leaderboardModal.open('coop');
+    },
   });
 
   const handlePickUpgrade = (optionIndex: 0 | 1 | 2): void => {
@@ -124,6 +129,9 @@ async function bootstrap(): Promise<void> {
       leaveSession();
     },
     onPickUpgrade: handlePickUpgrade,
+    onOpenLeaderboards: (tab) => {
+      leaderboardModal.open(tab);
+    },
   });
 
   network = new NetworkClient({
@@ -149,6 +157,7 @@ async function bootstrap(): Promise<void> {
     },
     onMatchStart: (msg: MatchStartMessage) => {
       localPlayerId = msg.localPlayerId;
+      leaderboardModal.close();
       lobbyUI.hideAll();
       hudUI.hideMatchOver();
       hudUI.hideUpgradeOffer();

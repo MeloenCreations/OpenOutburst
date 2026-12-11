@@ -4,7 +4,7 @@ const rawPort = Number(process.env.PORT ?? 3000);
 const PORT = Number.isFinite(rawPort) && rawPort > 0 ? Math.trunc(rawPort) : 3000;
 const DB_PATH = process.env.DB_PATH ?? './data/openoutburst.db';
 
-const { server, wss } = createServerApp();
+const { server, wss, db } = createServerApp({ dbPath: DB_PATH });
 
 server.listen(PORT, () => {
   const mode = process.env.NODE_ENV ?? 'development';
@@ -32,6 +32,7 @@ function shutdown(signal: NodeJS.Signals): void {
 
   wss.close(() => {
     server.close((err) => {
+      db.close();
       if (err) {
         console.error('[server] Error closing HTTP server:', err);
         process.exit(1);

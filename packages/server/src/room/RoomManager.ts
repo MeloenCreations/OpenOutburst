@@ -25,6 +25,7 @@ import {
   type ServerMessage,
   type WeaponId,
 } from '@openoutburst/shared';
+import type { LeaderboardDatabase } from '../db/Database.js';
 import { GameSimulation } from '../sim/GameSimulation.js';
 
 export interface RoomConnection {
@@ -53,6 +54,7 @@ export interface Room {
 export interface RoomManagerOptions {
   seedGenerator?: () => number;
   roomCodeGenerator?: () => string;
+  leaderboardDb?: LeaderboardDatabase;
 }
 
 function clampBotCount(raw: unknown): number {
@@ -79,10 +81,12 @@ export class RoomManager {
   private readonly playerToRoom = new Map<string, string>();
   private readonly seedGenerator: () => number;
   private readonly roomCodeGenerator: () => string;
+  private readonly leaderboardDb?: LeaderboardDatabase;
 
   constructor(options: RoomManagerOptions = {}) {
     this.seedGenerator = options.seedGenerator ?? defaultSeedGenerator;
     this.roomCodeGenerator = options.roomCodeGenerator ?? defaultRoomCodeGenerator;
+    this.leaderboardDb = options.leaderboardDb;
   }
 
   public getRoomCount(): number {
@@ -420,6 +424,10 @@ export class RoomManager {
       sim.addPlayer(p.id, p.nickname, p.weaponId, false);
     }
 
+    if (room.settings.mode === 'br' && room.settings.botCount > 0) {
+      sim.addBots(room.settings.botCount);
+    }
+
     room.phase = 'playing';
     room.sim = sim;
 
@@ -514,8 +522,23 @@ export class RoomManager {
       room.phase = 'ended';
       this.stopRoomTimer(room);
       if (matchOver) {
+        let leaderboardUpdated = matchOver.leaderboardUpdated;
+        if (this.leaderboardDb) {
+          if (matchOver.mode === 'coop') {
+            leaderboardUpdated = this.leaderboardDb.recordCoopMatch(matchOver.summary);
+          } else {
+            leaderboardUpdated = this.leaderboardDb.recordBrMatch(
+              matchOver.summary,
+              matchOver.winnerId,
+            );
+          }
+        }
+        const payload =
+          leaderboardUpdated === matchOver.leaderboardUpdated
+            ? matchOver
+            : { ...matchOver, leaderboardUpdated };
         for (const p of room.players) {
-          p.conn.send(matchOver);
+          p.conn.send(payload);
         }
       }
     }

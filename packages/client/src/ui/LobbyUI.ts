@@ -33,6 +33,7 @@ export interface LobbyCallbacks {
   onLobbyUpdate: (payload: Omit<LobbyUpdateMessage, 'type'>) => void;
   onStartMatch: () => void;
   onLeaveLobby: () => void;
+  onOpenLeaderboards?: () => void;
 }
 
 const STORAGE_NICKNAME_KEY = 'openoutburst_nickname';
@@ -317,9 +318,19 @@ export class LobbyUI {
       el('p', 'brand-subtitle', 'CO-OP HIGH-SCORE // BATTLE ROYALE PvPvE'),
     );
 
+    const landingRight = el('div', 'header-right-cluster');
+    const leaderboardsBtn = el('button', 'ui-btn ui-btn-compact ui-btn-amber', 'Leaderboards');
+    leaderboardsBtn.type = 'button';
+    leaderboardsBtn.addEventListener('click', () => {
+      this.callbacks.onOpenLeaderboards?.();
+    });
+
     this.landingStatusPill = el('div', 'status-pill connecting', 'CONNECTING...');
+    landingRight.appendChild(leaderboardsBtn);
+    landingRight.appendChild(this.landingStatusPill);
+
     header.appendChild(brandStack);
-    header.appendChild(this.landingStatusPill);
+    header.appendChild(landingRight);
     shell.appendChild(header);
 
     // Callsign panel
@@ -529,7 +540,12 @@ export class LobbyUI {
     this.modeBrBtn.type = 'button';
     this.modeBrBtn.addEventListener('click', () => {
       if (this.isLocalHost() && this.lastRoomState?.settings.mode !== 'br') {
-        this.callbacks.onLobbyUpdate({ mode: 'br' });
+        const currentBots = this.lastRoomState?.settings.botCount ?? 0;
+        if (currentBots === 0) {
+          this.callbacks.onLobbyUpdate({ mode: 'br', botCount: 7 });
+        } else {
+          this.callbacks.onLobbyUpdate({ mode: 'br' });
+        }
       }
     });
     modeSeg.appendChild(this.modeCoopBtn);

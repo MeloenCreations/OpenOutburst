@@ -29,6 +29,7 @@ export interface HudCallbacks {
   onRematch?: () => void;
   onLeaveMatch?: () => void;
   onPickUpgrade?: (optionIndex: 0 | 1 | 2) => void;
+  onOpenLeaderboards?: (tab: 'coop' | 'br') => void;
 }
 
 export interface HudUpdateMeta {
@@ -645,7 +646,7 @@ export class HudUI {
     );
     if (msg.leaderboardUpdated) {
       tableHeader.appendChild(
-        el('span', 'host-controls-tag is-host', 'LEADERBOARD UPDATED'),
+        el('span', 'host-controls-tag is-host leaderboard-updated-badge', 'LEADERBOARD UPDATED'),
       );
     }
     tablePanel.appendChild(tableHeader);
@@ -747,6 +748,11 @@ export class HudUI {
       `waiting-host-note${this.isHost ? ' is-hidden' : ''}`,
       'Waiting for host to start rematch...',
     );
+    const leaderboardsBtn = el('button', 'ui-btn ui-btn-amber', 'Leaderboards');
+    leaderboardsBtn.type = 'button';
+    leaderboardsBtn.addEventListener('click', () => {
+      this.callbacks.onOpenLeaderboards?.(msg.mode);
+    });
     const rematchBtn = el(
       'button',
       `ui-btn ui-btn-cyan${this.isHost ? '' : ' is-hidden'}`,
@@ -761,6 +767,7 @@ export class HudUI {
     this.matchOverRematchBtn = rematchBtn;
 
     rightActions.appendChild(waitNote);
+    rightActions.appendChild(leaderboardsBtn);
     rightActions.appendChild(rematchBtn);
     footer.appendChild(leaveBtn);
     footer.appendChild(rightActions);

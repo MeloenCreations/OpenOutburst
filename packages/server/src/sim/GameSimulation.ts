@@ -25,6 +25,7 @@ import {
   PLAYER_VISUAL_RADIUS,
   SPATIAL_CELL_SIZE,
   STARTER_WEAPONS,
+  STARTER_WEAPON_IDS,
   SUPPLY_DROP_TELEGRAPH_SEC,
   TOXIC_PUDDLE_DPS,
   WORLD_EDGE_PADDING,
@@ -86,6 +87,12 @@ import {
   type BossStepContext,
   type PendingBeam,
 } from './BossController.js';
+import {
+  BOT_CALLSIGNS,
+  chooseBotUpgradeIndex,
+  computeBotInput,
+  type BotContext,
+} from './BotController.js';
 import { StormController, type StormPhaseSpec } from './StormController.js';
 import {
   createSubWeaponRuntimeState,
@@ -166,6 +173,7 @@ const BR_STARTER_SHAMBLERS_PER_PLAYER = 2;
 const BR_ZOMBIE_STORM_DECAY_BUFFER_PX = 240;
 const BR_ZOMBIE_STORM_DECAY_DPS = 45;
 const BR_LOOT_PINATA_GEM_COUNT = 7;
+const BOT_UPGRADE_DELAY_SEC = 0.4;
 
 const BR_PHASE_1_POOL: readonly ZombieArchetype[] = ['shambler', 'sprinter'];
 const BR_PHASE_2_POOL: readonly ZombieArchetype[] = [
@@ -287,6 +295,7 @@ export interface SimPlayer extends PlayerMoveState, SpatialItem, PlayerUpgradeSt
   toxicDamageAccum: number;
   stormEventAccumSec: number;
   stormDamageAccum: number;
+  botUpgradeDelaySec: number;
   placement?: number;
 }
 
@@ -359,6 +368,7 @@ export class GameSimulation {
   private readonly obstacleGrid: SpatialHashGrid<ObstacleSpatialItem>;
   private readonly xpOrbGrid: SpatialHashGrid<SimXpOrb>;
   private readonly pickupGrid: SpatialHashGrid<SimPickup>;
+  private readonly botBulletGrid: SpatialHashGrid<SimProjectile>;
   private readonly players = new Map<string, SimPlayer>();
   private readonly zombies = new Map<number, SimZombie>();
   private readonly xpOrbs = new Map<number, SimXpOrb>();
@@ -369,6 +379,7 @@ export class GameSimulation {
   private readonly obstacleScratch: ObstacleSpatialItem[] = [];
   private readonly xpOrbScratch: SimXpOrb[] = [];
   private readonly pickupScratch: SimPickup[] = [];
+  private readonly botBulletScratch: SimProjectile[] = [];
   private readonly splashZombieScratch: SimZombie[] = [];
   private readonly splashPlayerScratch: SimPlayer[] = [];
   private readonly chainZombieScratch: SimZombie[] = [];
@@ -399,6 +410,7 @@ export class GameSimulation {
   private nextSupplyDropId = 1;
   private supplyDropTimerSec: number;
   private nextSpawnIndex = 0;
+  private nextBotIndex = 1;
 
   // Battle Royale state
   private brSpawnsInitialized = false;
@@ -463,6 +475,7 @@ export class GameSimulation {
     this.obstacleGrid = new SpatialHashGrid<ObstacleSpatialItem>(SPATIAL_CELL_SIZE);
     this.xpOrbGrid = new SpatialHashGrid<SimXpOrb>(SPATIAL_CELL_SIZE);
     this.pickupGrid = new SpatialHashGrid<SimPickup>(SPATIAL_CELL_SIZE);
+    this.botBulletGrid = new SpatialHashGrid<SimProjectile>(SPATIAL_CELL_SIZE);
 
     for (const obs of this.map.obstacles) {
       if (obs.shape === 'circle') {
@@ -745,6 +758,24 @@ export class GameSimulation {
     this.playerGrid.insert(player);
   }
 
+  public addBots(count: number): void {
+    const slotsAvailable = Math.max(0, MAX_PLAYERS_PER_ROOM - this.players.size);
+    const toSpawn = Math.min(Math.max(0, Math.trunc(count)), slotsAvailable);
+
+    for (let i = 0; i < toSpawn; i++) {
+      let botNum = this.nextBotIndex++;
+      let botId = `bot_${botNum}`;
+      while (this.players.has(botId)) {
+        botNum = this.nextBotIndex++;
+        botId = `bot_${botNum}`;
+      }
+      const callsign =
+        BOT_CALLSIGNS[(botNum - 1) % BOT_CALLSIGNS.length] ?? '[BOT] Viper';
+      const weaponId = this.prng.pick(STARTER_WEAPON_IDS);
+      this.addPlayer(botId, callsign, weaponId, true);
+    }
+  }
+
   public addLateJoinPlayer(
     id: string,
     nickname: string,
@@ -962,6 +993,7 @@ export class GameSimulation {
     this.stepBurnPools(dt);
     const activeHazards = this.getActiveHazards();
 
+    this.stepBots(dt);
     this.stepPlayers(dt, activeHazards);
     this.stepPickups();
     if (this.config.mode === 'br') {
@@ -1186,6 +1218,7 @@ export class GameSimulation {
       toxicDamageAccum: 0,
       stormEventAccumSec: 0,
       stormDamageAccum: 0,
+      botUpgradeDelaySec: BOT_UPGRADE_DELAY_SEC,
     };
   }
 
@@ -1403,6 +1436,65 @@ export class GameSimulation {
 
       if (emitReady) {
         h.burnEventAccumSec = 0;
+      }
+    }
+  }
+
+  private stepBots(dt: number): void {
+    let hasAliveBot = false;
+    for (const p of this.players.values()) {
+      if (p.isBot && p.lifeState === 'alive') {
+        hasAliveBot = true;
+        break;
+      }
+    }
+    if (!hasAliveBot) {
+      return;
+    }
+
+    if (this.botBulletGrid.size > 0) {
+      this.botBulletGrid.clear();
+    }
+    for (const bullet of this.bullets) {
+      this.botBulletGrid.insert(bullet);
+    }
+
+    const botCtx: BotContext = {
+      worldSize: this.map.worldSize,
+      mode: this.config.mode,
+      graceRemainingSec: this.graceRemainingSec,
+      storm: this.storm ? this.storm.getState() : null,
+      playerGrid: this.playerGrid,
+      zombieGrid: this.zombieGrid,
+      obstacleGrid: this.obstacleGrid,
+      pickupGrid: this.pickupGrid,
+      xpOrbGrid: this.xpOrbGrid,
+      bulletGrid: this.botBulletGrid,
+      supplyDrops: this.supplyDrops,
+      prng: this.prng,
+      tick: this.tick,
+      obstacleScratch: this.obstacleScratch,
+      bulletScratch: this.botBulletScratch,
+    };
+
+    for (const bot of this.players.values()) {
+      if (!bot.isBot || bot.lifeState !== 'alive') continue;
+
+      const botInput = computeBotInput(bot, botCtx);
+      this.queueInput(bot.id, botInput);
+
+      if (bot.upgradeQueue.length > 0) {
+        bot.botUpgradeDelaySec -= dt;
+        if (bot.botUpgradeDelaySec <= 0) {
+          const headOffer = bot.upgradeQueue[0];
+          if (headOffer) {
+            const idx = chooseBotUpgradeIndex(headOffer);
+            this.pickUpgrade(bot.id, idx);
+          }
+          bot.botUpgradeDelaySec = BOT_UPGRADE_DELAY_SEC;
+        }
+      } else {
+        bot.botUpgradeDelaySec = BOT_UPGRADE_DELAY_SEC;
       }
     }
   }

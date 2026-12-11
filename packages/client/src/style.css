@@ -372,6 +372,19 @@ body {
   box-shadow: 0 0 24px rgba(56, 189, 248, 0.28);
 }
 
+.ui-btn-amber {
+  border-color: rgba(251, 191, 36, 0.65);
+  background: rgba(251, 191, 36, 0.14);
+  color: #fef3c7;
+  box-shadow: 0 0 16px rgba(251, 191, 36, 0.14);
+}
+
+.ui-btn-amber:hover:not(:disabled) {
+  border-color: var(--accent-amber);
+  background: rgba(251, 191, 36, 0.24);
+  box-shadow: 0 0 22px rgba(251, 191, 36, 0.28);
+}
+
 .ui-btn-launch {
   height: 42px;
   padding: 0 22px;
@@ -2051,6 +2064,278 @@ body {
   text-shadow: 0 0 10px rgba(251, 191, 36, 0.35);
 }
 
+.leaderboard-updated-badge {
+  color: var(--accent-toxic);
+  border-color: rgba(74, 222, 128, 0.55);
+  background: rgba(74, 222, 128, 0.12);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Leaderboard Modal                                                         */
+/* ------------------------------------------------------------------------- */
+
+@keyframes leaderboardSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.leaderboard-overlay {
+  z-index: 45;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(251, 191, 36, 0.08), transparent 44%),
+    radial-gradient(circle at 80% 80%, rgba(56, 189, 248, 0.1), transparent 44%),
+    rgba(9, 13, 19, 0.88);
+}
+
+.leaderboard-shell {
+  width: min(880px, 100%);
+  max-height: min(88vh, 760px);
+}
+
+.leaderboard-header {
+  align-items: center;
+}
+
+.leaderboard-title {
+  font-size: clamp(20px, 3.2vw, 28px);
+}
+
+.leaderboard-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.leaderboard-tabs {
+  flex: 1 1 320px;
+}
+
+.leaderboard-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.leaderboard-diff-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-panel-solid);
+  border: 1px solid var(--border-subtle);
+}
+
+.diff-pill-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.diff-pill-btn:hover {
+  color: var(--text-main);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.diff-pill-btn.is-active {
+  color: var(--accent-cyan);
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.leaderboard-panel {
+  min-height: 0;
+  flex: 1;
+}
+
+.leaderboard-body {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.leaderboard-table-wrap {
+  max-height: min(50vh, 430px);
+  overflow-y: auto;
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(13, 17, 23, 0.65);
+}
+
+.leaderboard-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-elevated);
+}
+
+.leaderboard-cell-rank {
+  width: 54px;
+}
+
+.leaderboard-cell-squad {
+  max-width: 280px;
+}
+
+.leaderboard-squad-names {
+  display: block;
+  font-weight: 700;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.leaderboard-cell-score {
+  color: var(--accent-cyan);
+}
+
+.leaderboard-cell-wins {
+  color: var(--accent-amber);
+}
+
+.leaderboard-table tbody tr.is-rank-1 td {
+  background: rgba(251, 191, 36, 0.06);
+}
+
+.leaderboard-table tbody tr.is-rank-2 td {
+  background: rgba(203, 213, 225, 0.04);
+}
+
+.leaderboard-table tbody tr.is-rank-3 td {
+  background: rgba(217, 119, 6, 0.04);
+}
+
+.rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--text-muted);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+}
+
+.rank-badge.rank-gold {
+  color: #fef08a;
+  border-color: rgba(251, 191, 36, 0.85);
+  background: rgba(251, 191, 36, 0.22);
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.28);
+}
+
+.rank-badge.rank-silver {
+  color: #f1f5f9;
+  border-color: rgba(203, 213, 225, 0.75);
+  background: rgba(148, 163, 184, 0.22);
+  box-shadow: 0 0 10px rgba(203, 213, 225, 0.2);
+}
+
+.rank-badge.rank-bronze {
+  color: #fed7aa;
+  border-color: rgba(234, 88, 12, 0.75);
+  background: rgba(234, 88, 12, 0.2);
+  box-shadow: 0 0 10px rgba(234, 88, 12, 0.2);
+}
+
+.diff-badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-main);
+  background: var(--bg-elevated);
+}
+
+.diff-badge.is-normal {
+  color: var(--accent-toxic);
+  border-color: rgba(74, 222, 128, 0.48);
+  background: rgba(74, 222, 128, 0.12);
+}
+
+.diff-badge.is-hard {
+  color: var(--accent-amber);
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(251, 191, 36, 0.14);
+}
+
+.diff-badge.is-nightmare {
+  color: #fda4af;
+  border-color: rgba(255, 42, 109, 0.6);
+  background: rgba(255, 42, 109, 0.15);
+}
+
+.leaderboard-state-box {
+  min-height: 210px;
+  padding: 24px 16px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: rgba(13, 17, 23, 0.6);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.leaderboard-state-box.is-error {
+  border-color: rgba(255, 42, 109, 0.55);
+  background: rgba(24, 12, 18, 0.55);
+}
+
+.leaderboard-state-title {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 800;
+  color: #fecdd3;
+}
+
+.leaderboard-state-text {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.leaderboard-state-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.leaderboard-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(56, 189, 248, 0.2);
+  border-top-color: var(--accent-cyan);
+  animation: leaderboardSpin 0.8s linear infinite;
+}
+
 @media (max-width: 780px) {
   .lobby-grid,
   .action-cards,
@@ -2064,5 +2349,9 @@ body {
 
   .hud-bottom-right {
     display: none;
+  }
+
+  .leaderboard-tabs {
+    flex: 1 1 100%;
   }
 }

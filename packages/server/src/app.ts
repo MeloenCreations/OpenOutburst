@@ -9,16 +9,24 @@ import {
   TICK_RATE,
   generateMap,
   isClientMessageType,
+  isDifficulty,
   type ClientMessage,
+  type Difficulty,
   type ServerMessage,
 } from '@openoutburst/shared';
+import { LeaderboardDatabase } from './db/Database.js';
 import { RoomManager, type RoomConnection } from './room/RoomManager.js';
+
+export interface ServerAppOptions {
+  dbPath?: string;
+}
 
 export interface ServerApp {
   app: Express;
   server: Server;
   wss: WebSocketServer;
   roomManager: RoomManager;
+  db: LeaderboardDatabase;
 }
 
 const DEFAULT_PREVIEW_SEED = 1337;
@@ -60,11 +68,13 @@ function parseClientMessage(raw: RawData): ClientMessage | null {
   return parsed as ClientMessage;
 }
 
-export function createServerApp(): ServerApp {
+export function createServerApp(options: ServerAppOptions = {}): ServerApp {
   const app = express();
   app.use(express.json());
 
-  const roomManager = new RoomManager();
+  const dbPath = options.dbPath ?? process.env.DB_PATH ?? './data/openoutburst.db';
+  const db = new LeaderboardDatabase(dbPath);
+  const roomManager = new RoomManager({ leaderboardDb: db });
 
   app.get('/health', (_req: Request, res: Response) => {
     res.status(200).json({
@@ -80,6 +90,24 @@ export function createServerApp(): ServerApp {
     const seed = Number.isFinite(rawSeed) ? Math.trunc(rawSeed) : DEFAULT_PREVIEW_SEED;
     const map = generateMap(seed);
     res.status(200).json(map);
+  });
+
+  app.get('/api/leaderboard/coop', (req: Request, res: Response) => {
+    const rawDifficulty =
+      typeof req.query.difficulty === 'string' ? req.query.difficulty : 'all';
+    const difficulty: 'all' | Difficulty =
+      rawDifficulty === 'all' || isDifficulty(rawDifficulty) ? rawDifficulty : 'all';
+    const rawLimit =
+      typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+    const entries = db.getCoopLeaderboard({ difficulty, limit: rawLimit });
+    res.status(200).json({ entries });
+  });
+
+  app.get('/api/leaderboard/br', (req: Request, res: Response) => {
+    const rawLimit =
+      typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+    const entries = db.getBrLeaderboard({ limit: rawLimit });
+    res.status(200).json({ entries });
   });
 
   if (process.env.NODE_ENV === 'production') {
@@ -136,7 +164,13 @@ export function createServerApp(): ServerApp {
 
   wss.on('close', () => {
     roomManager.disposeAll();
+    db.close();
   });
 
-  return { app, server, wss, roomManager };
+  server.on('close', () => {
+    roomManager.disposeAll();
+    db.close();
+  });
+
+  return { app, server, wss, roomManager, db };
 }
