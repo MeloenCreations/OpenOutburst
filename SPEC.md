@@ -27,8 +27,8 @@ openoutburst/
 ├── Dockerfile                # Single-container production build (Fly.io / Render)
 ├── fly.toml                  # Optional Fly.io config with SQLite volume mount
 ├── SPEC.md                   # This specification
-├── CLAUDE.md                 # AI coding agent instructions & invariants
-├── ROADMAP.md                # 5-day milestone & prompt plan
+├── AGENTS.md                 # Antigravity workspace rules & invariants
+├── ROADMAP.md                # Phased Antigravity build plan
 └── packages/
     ├── shared/               # Pure TS: types, protocol, weapon/zombie/upgrade tables, math, map gen
     ├── server/               # Node.js + TS + ws + Express + better-sqlite3 authoritative server
@@ -286,7 +286,7 @@ Each Boss spawns with a dramatic warning siren, top-center Boss Health Bar, and 
 
 ## 11. Explicit Non-Goals (Scope Guardrails)
 
-To guarantee a rock-solid, deployed, fun game within 5 days:
+To keep the v1 release focused, maintainable, and rock-solid:
 - **No user accounts, passwords, or OAuth** (nicknames + SQLite leaderboards only).
 - **No mobile touch joystick** (desktop mouse + keyboard experience first).
 - **No external image/audio asset packs or external CDNs** (100% self-contained bundle).

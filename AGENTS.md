@@ -1,6 +1,6 @@
-# CLAUDE.md — Engineering Guidelines for OpenOutburst
+# AGENTS.md — Antigravity Engineering Rules for OpenOutburst
 
-Read `SPEC.md` for full game design and feature requirements, and `ROADMAP.md` for the phased build plan.
+Read `SPEC.md` for full game design and technical requirements, and `ROADMAP.md` for the phased build plan.
 
 ## Architecture & Workspace Layout
 
@@ -18,12 +18,12 @@ This is a strict TypeScript npm-workspaces monorepo:
 2. **Server Authority & Netcode Hygiene:**
    - The server is authoritative for HP, damage, kills, XP, level-up offers, upgrade validation, supply drop capture, storm damage, and win/loss conditions.
    - Never trust client-reported damage or upgrade IDs without verifying the upgrade was actually offered in that player's active queue.
-   - Keep snapshots lean: quantize positions (`Math.round`), throttle full static state to `match_start`, and emit transient FX as tick `events[]`.
+   - Keep snapshots lean: quantize positions (`Math.round`), send static map data once on `match_start`, and emit transient FX as tick `events[]`.
 
 3. **60 FPS / 30 Hz Performance Discipline:**
    - Server simulation tick MUST stay well under `10ms` (budget `33ms`) with 12 players, 150 zombies, and 1,000 bullets. Always use the `SpatialHashGrid` for broad-phase queries — never `O(N*M)` nested loops over all bullets × all zombies.
    - In PixiJS, pool or reuse sprite/graphics objects for bullets, XP gems, particles, and damage numbers instead of allocating/destroying textures every frame. Cap decals (e.g., max 250 in a ring buffer).
-   - Keep PixiJS world rendering cleanly separated from DOM overlays (HUD, lobby, upgrade cards, leaderboards).
+   - Keep PixiJS WebGL world rendering cleanly separated from DOM overlays (HUD, lobby, upgrade cards, leaderboards).
 
 4. **Bullet-Hell Readability & Game Feel:**
    - Player damage hitbox (`r = 12px`) MUST be smaller than visual sprite (`r = 18px`) for fair bullet weaving.
@@ -43,14 +43,14 @@ This is a strict TypeScript npm-workspaces monorepo:
 
 ## Standard Commands
 
-Update these exact scripts in root `package.json` when scaffolding Day 1:
+Configure and maintain these exact scripts in the root `package.json`:
 
 ```bash
 npm run dev          # Run server (tsx watch) + client (vite) concurrently
 npm run build        # Build shared -> server -> client
 npm run typecheck    # tsc --noEmit across all workspaces
 npm test             # Run Vitest unit & simulation tests
-npm run test:e2e     # Run Playwright smoke / multi-client tests (Day 5)
+npm run test:e2e     # Run Playwright smoke / multi-client tests
 ```
 
 ## Verification & Git Workflow
@@ -59,6 +59,6 @@ npm run test:e2e     # Run Playwright smoke / multi-client tests (Day 5)
   1. Run `npm run typecheck` (must pass with 0 errors).
   2. Run `npm test` (all unit and simulation tests pass).
   3. Run `npm run build` (clean production bundle).
-  4. Verify live behavior (start dev server or run headless simulation/Playwright check; confirm zero runtime/console errors).
-- **Commit cleanly after every green milestone** with a clear message (e.g., `feat: milestone 1.2 - authoritative ws server and pixijs arena`).
+  4. Verify live behavior — start the dev server and inspect the running app in the browser (check visual rendering, controls, multiplayer sync, and zero console errors).
+- **Commit cleanly after every green milestone** with a clear message (e.g., `feat: phase 1.2 - authoritative ws server and pixijs arena`).
 - **Keep secrets out of git:** never commit `.env` files, API keys, or `*.db` files.
