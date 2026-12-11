@@ -17,6 +17,7 @@ import {
   MINI_BOSS_RADIUS_MULTIPLIER,
   MINI_BOSS_SCORE_MULTIPLIER,
   PLAYER_BASE_HP,
+  PLAYER_BASE_PICKUP_RADIUS,
   PLAYER_DASH_COOLDOWN_SEC,
   PLAYER_HITBOX_RADIUS,
   PLAYER_VISUAL_RADIUS,
@@ -35,6 +36,7 @@ import {
   getBossForWave,
   getCoopPlayerScale,
   getWeaponProfile,
+  getXpToNextLevel,
   normalize,
   resolveCircleObstacle,
   sanitizeNickname,
@@ -48,6 +50,7 @@ import {
   type GameMode,
   type MapHazard,
   type MatchOverMessage,
+  type ModifierUpgradeId,
   type PlayerLifeState,
   type PlayerMatchSummary,
   type PlayerMoveState,
@@ -58,8 +61,12 @@ import {
   type SnapshotBullet,
   type SnapshotMessage,
   type SnapshotPlayer,
+  type SnapshotXpOrb,
   type SnapshotZombie,
   type SubWeaponId,
+  type SurvivalUpgradeId,
+  type UpgradeCard,
+  type UpgradeOfferMessage,
   type WaveState,
   type WeaponId,
   type WeaponProfile,
@@ -71,6 +78,20 @@ import {
   type BossStepContext,
   type PendingBeam,
 } from './BossController.js';
+import {
+  createSubWeaponRuntimeState,
+  stepPlayerSubWeapons,
+  type PendingFriendlyMortar,
+  type SubWeaponRuntimeState,
+  type SubWeaponStepContext,
+} from './SubWeaponController.js';
+import {
+  applyUpgradeCard,
+  createInitialMods,
+  createInitialSurvivalStacks,
+  rollUpgradeOffer,
+  type PlayerUpgradeState,
+} from './UpgradeSystem.js';
 import {
   getBloaterBulletCount,
   resolveZombieObstaclesAndBounds,
@@ -101,6 +122,14 @@ const BLOATER_BULLET_RADIUS = 7;
 const BLOATER_BULLET_DAMAGE = 16;
 const BLOATER_BULLET_RANGE = 520;
 const ZOMBIE_CONTACT_COOLDOWN_SEC = 0.65;
+const XP_ORB_RADIUS = 8;
+const XP_ORB_MAGNET_SPEED = 560;
+const XP_ORB_BREATHER_MAGNET_SPEED = 900;
+const NANO_SHIELD_REGEN_DELAY_SEC = 5.0;
+const NANO_SHIELD_REGEN_PER_SEC = 12;
+const EXPLOSIVE_ROUNDS_RADIUS = 72;
+const HOMING_RANGE = 360;
+const SPLIT_SHOT_ANGLE_RAD = 0.6109;
 
 export interface GameSimulationConfig {
   seed: number;
@@ -112,6 +141,15 @@ export interface GameSimulationConfig {
   autoWaves?: boolean;
   initialWave?: number;
   onMatchOver?: (msg: MatchOverMessage) => void;
+  onUpgradeOffer?: (playerId: string, offer: UpgradeOfferMessage) => void;
+}
+
+export interface SimXpOrb extends SpatialItem {
+  readonly id: number;
+  x: number;
+  y: number;
+  readonly radius: number;
+  readonly value: number;
 }
 
 export interface SpawnZombieOptions {
@@ -135,7 +173,7 @@ export interface SimPlayerInput {
   dashPressed: boolean;
 }
 
-export interface SimPlayer extends PlayerMoveState, SpatialItem {
+export interface SimPlayer extends PlayerMoveState, SpatialItem, PlayerUpgradeState {
   readonly id: string;
   nickname: string;
   isBot: boolean;
@@ -145,6 +183,7 @@ export interface SimPlayer extends PlayerMoveState, SpatialItem {
   hp: number;
   maxHp: number;
   shield: number;
+  maxShield: number;
   lifeState: PlayerLifeState;
   weaponId: WeaponId;
   weaponLevel: number;
@@ -152,6 +191,8 @@ export interface SimPlayer extends PlayerMoveState, SpatialItem {
   level: number;
   xp: number;
   xpToNext: number;
+  pickupRadius: number;
+  timeSinceDamageSec: number;
   kills: number;
   playerKills: number;
   damageDealt: number;
@@ -160,6 +201,10 @@ export interface SimPlayer extends PlayerMoveState, SpatialItem {
   reviveProgress: number;
   invulnTimerSec: number;
   subWeapons: Array<{ id: SubWeaponId; level: number }>;
+  mods: Record<ModifierUpgradeId, number>;
+  survivalStacks: Record<SurvivalUpgradeId, number>;
+  upgradeQueue: Array<[UpgradeCard, UpgradeCard, UpgradeCard]>;
+  subWeaponState: SubWeaponRuntimeState;
   fireCooldownSec: number;
   lastProcessedSeq: number;
   queuedInput: SimPlayerInput;
@@ -185,6 +230,11 @@ export interface SimProjectile {
   readonly slowFactor: number;
   readonly slowDurationSec: number;
   readonly hitTargetIds: Set<string>;
+  readonly homingStacks: number;
+  readonly explosiveStacks: number;
+  splitStacks: number;
+  readonly critStacks: number;
+  readonly isSplitChild: boolean;
 }
 
 function createEmptyInput(): SimPlayerInput {
@@ -224,18 +274,26 @@ export class GameSimulation {
   private readonly playerGrid: SpatialHashGrid<SimPlayer>;
   private readonly zombieGrid: SpatialHashGrid<SimZombie>;
   private readonly obstacleGrid: SpatialHashGrid<ObstacleSpatialItem>;
+  private readonly xpOrbGrid: SpatialHashGrid<SimXpOrb>;
   private readonly players = new Map<string, SimPlayer>();
   private readonly zombies = new Map<number, SimZombie>();
+  private readonly xpOrbs = new Map<number, SimXpOrb>();
   private readonly detonatedZombieIds = new Set<number>();
   private readonly playerScratch: SimPlayer[] = [];
   private readonly zombieScratch: SimZombie[] = [];
   private readonly obstacleScratch: ObstacleSpatialItem[] = [];
+  private readonly xpOrbScratch: SimXpOrb[] = [];
+  private readonly splashZombieScratch: SimZombie[] = [];
+  private readonly splashPlayerScratch: SimPlayer[] = [];
   private readonly combinedHazardsScratch: MapHazard[] = [];
   private readonly alivePlayersScratch: ZombieTargetPlayer[] = [];
   private readonly onMatchOver?: (msg: MatchOverMessage) => void;
+  private readonly onUpgradeOffer?: (playerId: string, offer: UpgradeOfferMessage) => void;
 
   private bullets: SimProjectile[] = [];
+  private spawnedSplitProjectiles: SimProjectile[] = [];
   private pendingMortars: PendingMortar[] = [];
+  private pendingFriendlyMortars: PendingFriendlyMortar[] = [];
   private pendingBeams: PendingBeam[] = [];
   private tempHazards: TempHazard[] = [];
   private events: SimEvent[] = [];
@@ -244,6 +302,7 @@ export class GameSimulation {
   private graceRemainingSec: number;
   private nextBulletId = 1;
   private nextZombieId = 1;
+  private nextXpOrbId = 1;
   private nextTempHazardId = 100000;
   private nextSpawnIndex = 0;
 
@@ -275,6 +334,7 @@ export class GameSimulation {
     };
     this.difficultyMods = DIFFICULTY_PRESETS[config.difficulty];
     this.onMatchOver = config.onMatchOver;
+    this.onUpgradeOffer = config.onUpgradeOffer;
     if (config.initialWave !== undefined && config.initialWave >= 1) {
       this.wave = Math.floor(config.initialWave);
     }
@@ -286,6 +346,7 @@ export class GameSimulation {
     this.playerGrid = new SpatialHashGrid<SimPlayer>(SPATIAL_CELL_SIZE);
     this.zombieGrid = new SpatialHashGrid<SimZombie>(SPATIAL_CELL_SIZE);
     this.obstacleGrid = new SpatialHashGrid<ObstacleSpatialItem>(SPATIAL_CELL_SIZE);
+    this.xpOrbGrid = new SpatialHashGrid<SimXpOrb>(SPATIAL_CELL_SIZE);
 
     for (const obs of this.map.obstacles) {
       if (obs.shape === 'circle') {
@@ -340,6 +401,90 @@ export class GameSimulation {
 
   public getBullets(): ReadonlyArray<SimProjectile> {
     return this.bullets;
+  }
+
+  public getXpOrbs(): ReadonlyArray<SimXpOrb> {
+    return Array.from(this.xpOrbs.values());
+  }
+
+  public getPendingFriendlyMortars(): ReadonlyArray<PendingFriendlyMortar> {
+    return this.pendingFriendlyMortars;
+  }
+
+  public grantXp(playerId: string, amount: number): void {
+    const player = this.players.get(playerId);
+    if (!player || amount <= 0) return;
+
+    player.xp += amount;
+    while (player.xp >= player.xpToNext) {
+      player.xp -= player.xpToNext;
+      player.level += 1;
+      player.xpToNext = getXpToNextLevel(player.level);
+
+      this.events.push({
+        kind: 'levelUp',
+        playerId: player.id,
+        level: player.level,
+      });
+
+      const offer = rollUpgradeOffer(player, this.prng);
+      player.upgradeQueue.push(offer);
+      this.onUpgradeOffer?.(player.id, {
+        type: 'upgrade_offer',
+        queueCount: player.upgradeQueue.length,
+        choices: player.upgradeQueue[0]!,
+      });
+    }
+  }
+
+  public pickUpgrade(
+    playerId: string,
+    optionIndex: number,
+  ): { ok: boolean; error?: string; nextOffer?: UpgradeOfferMessage } {
+    const player = this.players.get(playerId);
+    if (!player) {
+      return { ok: false, error: 'Player not found.' };
+    }
+
+    if (optionIndex !== 0 && optionIndex !== 1 && optionIndex !== 2) {
+      return { ok: false, error: 'Invalid upgrade option index.' };
+    }
+
+    const headOffer = player.upgradeQueue[0];
+    if (!headOffer) {
+      return { ok: false, error: 'No pending upgrade offer.' };
+    }
+
+    const chosenCard = headOffer[optionIndex];
+    if (!chosenCard) {
+      return { ok: false, error: 'Upgrade choice unavailable.' };
+    }
+
+    const result = applyUpgradeCard(player, chosenCard);
+    if (result.healAmount && result.healAmount > 0) {
+      this.events.push({
+        kind: 'hit',
+        x: Math.round(player.x),
+        y: Math.round(player.y),
+        amount: result.healAmount,
+        style: 'heal',
+        targetId: player.id,
+      });
+    }
+
+    player.upgradeQueue.shift();
+
+    if (player.upgradeQueue.length > 0) {
+      const nextOffer: UpgradeOfferMessage = {
+        type: 'upgrade_offer',
+        queueCount: player.upgradeQueue.length,
+        choices: player.upgradeQueue[0]!,
+      };
+      this.onUpgradeOffer?.(player.id, nextOffer);
+      return { ok: true, nextOffer };
+    }
+
+    return { ok: true };
   }
 
   public getTempHazards(): ReadonlyArray<TempHazard> {
@@ -628,11 +773,14 @@ export class GameSimulation {
     const activeHazards = this.getActiveHazards();
 
     this.stepPlayers(dt, activeHazards);
+    this.stepSubWeapons(dt);
     this.stepProximityRevives(dt);
     this.stepZombies(dt);
     this.stepPendingMortars(dt);
+    this.stepPendingFriendlyMortars(dt);
     this.stepPendingBeams(dt);
     this.stepProjectiles(dt);
+    this.stepXpOrbs(dt);
 
     if (this.config.mode === 'coop') {
       this.stepComboDecay(dt);
@@ -661,6 +809,7 @@ export class GameSimulation {
         hp: Math.round(p.hp),
         maxHp: Math.round(p.maxHp),
         shield: Math.round(p.shield),
+        maxShield: Math.round(p.maxShield),
         lifeState: p.lifeState,
         weaponId: p.weaponId,
         weaponLevel: p.weaponLevel,
@@ -670,9 +819,12 @@ export class GameSimulation {
         dashCooldownSec: Number(p.dashCooldownSec.toFixed(2)),
         dashMaxCooldownSec: p.dashMaxCooldownSec ?? PLAYER_DASH_COOLDOWN_SEC,
         dashing: p.dashTimeRemainingSec > 0,
+        speedMultiplier: Number((p.speedMultiplier ?? 1).toFixed(3)),
+        dashDistanceMultiplier: Number((p.dashDistanceMultiplier ?? 1).toFixed(3)),
         kills: p.kills,
         playerKills: p.playerKills,
         subWeapons: p.subWeapons.map((sw) => ({ ...sw })),
+        mods: { ...p.mods },
       };
       if (p.evolvedWeaponId !== undefined) {
         snapPlayer.evolvedWeaponId = p.evolvedWeaponId;
@@ -722,7 +874,12 @@ export class GameSimulation {
       players,
       zombies,
       bullets,
-      xpOrbs: [],
+      xpOrbs: Array.from(this.xpOrbs.values(), (o): SnapshotXpOrb => ({
+        id: o.id,
+        x: Math.round(o.x),
+        y: Math.round(o.y),
+        value: o.value,
+      })),
       pickups: [],
       supplyDrops: [],
       events: this.events,
@@ -771,12 +928,15 @@ export class GameSimulation {
       hp: PLAYER_BASE_HP,
       maxHp: PLAYER_BASE_HP,
       shield: 0,
+      maxShield: 0,
       lifeState,
       weaponId,
       weaponLevel: 1,
       level,
       xp: 0,
-      xpToNext: 100,
+      xpToNext: getXpToNextLevel(level),
+      pickupRadius: PLAYER_BASE_PICKUP_RADIUS,
+      timeSinceDamageSec: NANO_SHIELD_REGEN_DELAY_SEC,
       kills: 0,
       playerKills: 0,
       damageDealt: 0,
@@ -785,6 +945,10 @@ export class GameSimulation {
       reviveProgress: 0,
       invulnTimerSec: 0,
       subWeapons: [],
+      mods: createInitialMods(),
+      survivalStacks: createInitialSurvivalStacks(),
+      upgradeQueue: [],
+      subWeaponState: createSubWeaponRuntimeState(),
       dashTimeRemainingSec: 0,
       dashCooldownSec: 0,
       dashDirX: 1,
@@ -792,6 +956,7 @@ export class GameSimulation {
       slowFactor: 1.0,
       slowTimerSec: 0,
       speedMultiplier: 1.0,
+      dashDistanceMultiplier: 1.0,
       dashMaxCooldownSec: PLAYER_DASH_COOLDOWN_SEC,
       fireCooldownSec: 0,
       lastProcessedSeq: 0,
@@ -903,6 +1068,18 @@ export class GameSimulation {
       this.applyToxicPuddleDamage(player, stepResult.inToxicPuddle, dt);
       if (player.lifeState !== 'alive') {
         continue;
+      }
+
+      player.timeSinceDamageSec += dt;
+      if (
+        player.maxShield > 0 &&
+        player.shield < player.maxShield &&
+        player.timeSinceDamageSec >= NANO_SHIELD_REGEN_DELAY_SEC
+      ) {
+        player.shield = Math.min(
+          player.maxShield,
+          player.shield + NANO_SHIELD_REGEN_PER_SEC * dt,
+        );
       }
 
       if (player.fireCooldownSec > 0) {
@@ -1100,6 +1277,220 @@ export class GameSimulation {
       }
     }
     this.pendingMortars = surviving;
+  }
+
+  private stepSubWeapons(dt: number): void {
+    let hasAnySubWeapon = false;
+    for (const player of this.players.values()) {
+      if (player.lifeState === 'alive' && player.subWeapons.length > 0) {
+        hasAnySubWeapon = true;
+        break;
+      }
+    }
+    if (!hasAnySubWeapon) return;
+
+    const pvpEnabled = this.config.mode === 'br' && this.graceRemainingSec <= 0;
+    const ctx: SubWeaponStepContext<SimPlayer> = {
+      worldSize: this.map.worldSize,
+      pvpEnabled,
+      zombieGrid: this.zombieGrid,
+      playerGrid: this.playerGrid,
+      damageZombie: (zombie, amount, ownerId, knockbackPx, kbDirX, kbDirY) => {
+        this.applyDirectDamageToZombie(
+          zombie,
+          amount,
+          ownerId,
+          'normal',
+          knockbackPx,
+          kbDirX,
+          kbDirY,
+        );
+      },
+      damageEnemyPlayer: (target, amount, ownerId, knockbackPx, kbDirX, kbDirY) => {
+        this.applyDirectDamageToEnemyPlayer(
+          target,
+          amount,
+          ownerId,
+          'pvp',
+          knockbackPx,
+          kbDirX,
+          kbDirY,
+        );
+      },
+      spawnProjectile: (spec) => {
+        const bullet: SimProjectile = {
+          id: this.nextBulletId++,
+          ownerId: spec.ownerId,
+          faction: 'player',
+          x: spec.x,
+          y: spec.y,
+          vx: spec.vx,
+          vy: spec.vy,
+          radius: spec.radius,
+          damage: spec.damage,
+          color: spec.color,
+          remainingRange: spec.range,
+          pierceRemaining: 0,
+          ricochetRemaining: 0,
+          knockback: 0,
+          slowFactor: 1.0,
+          slowDurationSec: 0,
+          hitTargetIds: new Set<string>(),
+          homingStacks: 0,
+          explosiveStacks: 0,
+          splitStacks: 0,
+          critStacks: 0,
+          isSplitChild: false,
+        };
+        if (!this.checkObstacleHit(bullet)) {
+          this.bullets.push(bullet);
+        }
+      },
+      clearEnemyBulletsInRadius: (cx, cy, radius) => {
+        const rSq = radius * radius;
+        this.bullets = this.bullets.filter(
+          (b) => b.faction === 'player' || distSq(b.x, b.y, cx, cy) > rSq,
+        );
+      },
+      spawnFriendlyMortar: (mortar) => {
+        this.pendingFriendlyMortars.push(mortar);
+      },
+      emitEvent: (event) => {
+        this.events.push(event);
+      },
+    };
+
+    for (const player of this.players.values()) {
+      if (player.lifeState === 'alive' && player.subWeapons.length > 0) {
+        stepPlayerSubWeapons(player, dt, ctx);
+      }
+    }
+  }
+
+  private stepPendingFriendlyMortars(dt: number): void {
+    if (this.pendingFriendlyMortars.length === 0) return;
+
+    const pvpEnabled = this.config.mode === 'br' && this.graceRemainingSec <= 0;
+    const surviving: PendingFriendlyMortar[] = [];
+
+    for (const mortar of this.pendingFriendlyMortars) {
+      mortar.remainingSec -= dt;
+      if (mortar.remainingSec > 0) {
+        surviving.push(mortar);
+        continue;
+      }
+
+      this.events.push({
+        kind: 'explosion',
+        x: Math.round(mortar.x),
+        y: Math.round(mortar.y),
+        radius: mortar.radius,
+        color: COLORS.zombieAcidLime,
+      });
+
+      const zombieCandidates = this.zombieGrid.queryCircle(
+        mortar.x,
+        mortar.y,
+        mortar.radius,
+        this.zombieScratch,
+      );
+      for (const zombie of zombieCandidates) {
+        if (zombie.hp <= 0) continue;
+        this.applyDirectDamageToZombie(zombie, mortar.damage, mortar.ownerId, 'normal');
+      }
+
+      if (pvpEnabled) {
+        const playerCandidates = this.playerGrid.queryCircle(
+          mortar.x,
+          mortar.y,
+          mortar.radius,
+          this.playerScratch,
+        );
+        for (const target of playerCandidates) {
+          if (target.id === mortar.ownerId || target.lifeState !== 'alive') continue;
+          this.applyDirectDamageToEnemyPlayer(target, mortar.damage, mortar.ownerId, 'pvp');
+        }
+      }
+    }
+
+    this.pendingFriendlyMortars = surviving;
+  }
+
+  private stepXpOrbs(dt: number): void {
+    if (this.xpOrbs.size === 0) return;
+
+    const alivePlayers: SimPlayer[] = [];
+    for (const p of this.players.values()) {
+      if (p.lifeState === 'alive') {
+        alivePlayers.push(p);
+      }
+    }
+    if (alivePlayers.length === 0) return;
+
+    const collectRadius = PLAYER_VISUAL_RADIUS + XP_ORB_RADIUS;
+    const collectRadiusSq = collectRadius * collectRadius;
+    const breatherMagnet = this.config.mode === 'coop' && this.inBreather;
+    const orbTargets = new Map<number, { orb: SimXpOrb; player: SimPlayer; dSq: number }>();
+
+    if (breatherMagnet) {
+      for (const orb of this.xpOrbs.values()) {
+        let bestPlayer: SimPlayer | null = null;
+        let bestDistSq = Infinity;
+        for (const p of alivePlayers) {
+          const dSq = distSq(orb.x, orb.y, p.x, p.y);
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestPlayer = p;
+          }
+        }
+        if (bestPlayer) {
+          orbTargets.set(orb.id, { orb, player: bestPlayer, dSq: bestDistSq });
+        }
+      }
+    } else {
+      for (const player of alivePlayers) {
+        const pickupSq = player.pickupRadius * player.pickupRadius;
+        const queryRadius = Math.max(player.pickupRadius, collectRadius);
+        const nearby = this.xpOrbGrid.queryCircle(
+          player.x,
+          player.y,
+          queryRadius,
+          this.xpOrbScratch,
+        );
+        for (const orb of nearby) {
+          const dSq = distSq(orb.x, orb.y, player.x, player.y);
+          if (dSq > pickupSq && dSq > collectRadiusSq) continue;
+          const existing = orbTargets.get(orb.id);
+          if (!existing || dSq < existing.dSq) {
+            orbTargets.set(orb.id, { orb, player, dSq });
+          }
+        }
+      }
+    }
+
+    const speed = breatherMagnet ? XP_ORB_BREATHER_MAGNET_SPEED : XP_ORB_MAGNET_SPEED;
+    const maxMove = speed * dt;
+
+    for (const { orb, player, dSq } of orbTargets.values()) {
+      if (dSq <= collectRadiusSq) {
+        this.xpOrbs.delete(orb.id);
+        this.xpOrbGrid.remove(orb);
+        this.grantXp(player.id, orb.value);
+        continue;
+      }
+
+      const d = Math.sqrt(dSq);
+      if (d - maxMove <= collectRadius) {
+        this.xpOrbs.delete(orb.id);
+        this.xpOrbGrid.remove(orb);
+        this.grantXp(player.id, orb.value);
+        continue;
+      }
+
+      orb.x += ((player.x - orb.x) / d) * maxMove;
+      orb.y += ((player.y - orb.y) / d) * maxMove;
+      this.xpOrbGrid.update(orb);
+    }
   }
 
   private stepPendingBeams(dt: number): void {
@@ -1450,6 +1841,8 @@ export class GameSimulation {
     if (player.lifeState !== 'alive') return false;
     if (player.dashTimeRemainingSec > 0 || player.invulnTimerSec > 0) return false;
 
+    player.timeSinceDamageSec = 0;
+
     let remaining = amount;
     if (player.shield > 0) {
       const absorbed = Math.min(player.shield, remaining);
@@ -1498,8 +1891,18 @@ export class GameSimulation {
       return;
     }
 
+    player.timeSinceDamageSec = 0;
+
     const dmg = TOXIC_PUDDLE_DPS * dt;
-    player.hp = Math.max(0, player.hp - dmg);
+    let remaining = dmg;
+    if (player.shield > 0) {
+      const absorbed = Math.min(player.shield, remaining);
+      player.shield -= absorbed;
+      remaining -= absorbed;
+    }
+    if (remaining > 0) {
+      player.hp = Math.max(0, player.hp - remaining);
+    }
     player.toxicEventAccumSec += dt;
     player.toxicDamageAccum += dmg;
 
@@ -1533,22 +1936,30 @@ export class GameSimulation {
     player: SimPlayer,
     profile: WeaponProfile,
   ): void {
-    if (profile.pellets <= 1) {
+    const multishotStacks = player.mods.multishot ?? 0;
+    const totalPellets = profile.pellets + multishotStacks;
+    const damageScale = multishotStacks > 0 ? 1 / (1 + 0.14 * multishotStacks) : 1;
+    const scaledDamage = Math.max(1, Math.round(profile.damage * damageScale));
+
+    if (totalPellets <= 1) {
       const jitter = (this.prng.next() - 0.5) * profile.spreadRad;
       const angle = player.aimAngle + jitter;
-      this.spawnSingleProjectile(player, profile, angle);
+      this.spawnSingleProjectile(player, profile, angle, scaledDamage);
       return;
     }
 
-    const count = profile.pellets;
-    const step = profile.spreadRad / Math.max(1, count - 1);
-    const start = -profile.spreadRad * 0.5;
+    const spreadRad =
+      multishotStacks > 0
+        ? Math.max(profile.spreadRad, 0.08 * (totalPellets - 1))
+        : profile.spreadRad;
+    const step = spreadRad / Math.max(1, totalPellets - 1);
+    const start = -spreadRad * 0.5;
     const jitterScale = step * 0.2;
 
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < totalPellets; i++) {
       const jitter = (this.prng.next() - 0.5) * jitterScale;
       const angle = player.aimAngle + start + i * step + jitter;
-      this.spawnSingleProjectile(player, profile, angle);
+      this.spawnSingleProjectile(player, profile, angle, scaledDamage);
     }
   }
 
@@ -1556,6 +1967,7 @@ export class GameSimulation {
     player: SimPlayer,
     profile: WeaponProfile,
     angle: number,
+    damageOverride?: number,
   ): void {
     const cos = Math.cos(angle);
     const sin = Math.sin(angle);
@@ -1568,15 +1980,20 @@ export class GameSimulation {
       vx: cos * profile.projectileSpeed,
       vy: sin * profile.projectileSpeed,
       radius: profile.projectileRadius,
-      damage: profile.damage,
+      damage: damageOverride ?? profile.damage,
       color: profile.color,
       remainingRange: profile.range,
-      pierceRemaining: profile.pierce,
-      ricochetRemaining: profile.ricochet,
+      pierceRemaining: profile.pierce + (player.mods.piercing ?? 0),
+      ricochetRemaining: profile.ricochet + (player.mods.ricochet ?? 0),
       knockback: profile.knockback,
       slowFactor: profile.slowFactor,
       slowDurationSec: profile.slowDurationSec,
       hitTargetIds: new Set<string>(),
+      homingStacks: player.mods.homing_guidance ?? 0,
+      explosiveStacks: player.mods.explosive_rounds ?? 0,
+      splitStacks: player.mods.split_shot ?? 0,
+      critStacks: player.mods.overclocked_crits ?? 0,
+      isSplitChild: false,
     };
 
     // Guard against spawning inside an obstacle when pressed flush against cover
@@ -1606,6 +2023,11 @@ export class GameSimulation {
       slowFactor: 1.0,
       slowDurationSec: 0,
       hitTargetIds: new Set<string>(),
+      homingStacks: 0,
+      explosiveStacks: 0,
+      splitStacks: 0,
+      critStacks: 0,
+      isSplitChild: false,
     };
 
     if (
@@ -1625,6 +2047,7 @@ export class GameSimulation {
     const pvpEnabled = this.config.mode === 'br' && this.graceRemainingSec <= 0;
     const worldSize = this.map.worldSize;
     const surviving: SimProjectile[] = [];
+    this.spawnedSplitProjectiles = [];
 
     for (const bullet of this.bullets) {
       const totalDist = Math.hypot(bullet.vx * dt, bullet.vy * dt);
@@ -1635,6 +2058,10 @@ export class GameSimulation {
       let destroyed = false;
 
       for (let s = 0; s < subSteps; s++) {
+        if (bullet.faction === 'player' && bullet.homingStacks > 0) {
+          this.steerHomingProjectile(bullet, subDt, pvpEnabled);
+        }
+
         bullet.x += bullet.vx * subDt;
         bullet.y += bullet.vy * subDt;
         bullet.remainingRange -= stepDist;
@@ -1650,7 +2077,7 @@ export class GameSimulation {
         }
 
         if (bullet.faction === 'player') {
-          if (this.checkZombieHits(bullet)) {
+          if (this.checkZombieHits(bullet, pvpEnabled)) {
             destroyed = true;
             break;
           }
@@ -1674,7 +2101,64 @@ export class GameSimulation {
       }
     }
 
+    for (const shard of this.spawnedSplitProjectiles) {
+      surviving.push(shard);
+    }
+    this.spawnedSplitProjectiles = [];
     this.bullets = surviving;
+  }
+
+  private steerHomingProjectile(
+    bullet: SimProjectile,
+    subDt: number,
+    pvpEnabled: boolean,
+  ): void {
+    const nearestZombie = this.zombieGrid.queryNearest(
+      bullet.x,
+      bullet.y,
+      HOMING_RANGE,
+      (z) => z.hp > 0 && !bullet.hitTargetIds.has(`z:${z.id}`),
+    );
+
+    let targetX: number | null = nearestZombie ? nearestZombie.x : null;
+    let targetY: number | null = nearestZombie ? nearestZombie.y : null;
+    let bestDistSq = nearestZombie
+      ? distSq(bullet.x, bullet.y, nearestZombie.x, nearestZombie.y)
+      : Infinity;
+
+    if (pvpEnabled) {
+      const nearestPlayer = this.playerGrid.queryNearest(
+        bullet.x,
+        bullet.y,
+        HOMING_RANGE,
+        (p) =>
+          p.id !== bullet.ownerId &&
+          p.lifeState === 'alive' &&
+          !bullet.hitTargetIds.has(p.id),
+      );
+      if (nearestPlayer) {
+        const pDistSq = distSq(bullet.x, bullet.y, nearestPlayer.x, nearestPlayer.y);
+        if (pDistSq < bestDistSq) {
+          targetX = nearestPlayer.x;
+          targetY = nearestPlayer.y;
+        }
+      }
+    }
+
+    if (targetX === null || targetY === null) return;
+
+    const desiredAngle = Math.atan2(targetY - bullet.y, targetX - bullet.x);
+    const currentAngle = Math.atan2(bullet.vy, bullet.vx);
+    let diff = desiredAngle - currentAngle;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+
+    const maxTurn = (2.6 + (bullet.homingStacks - 1) * 1.0) * subDt;
+    const turn = clamp(diff, -maxTurn, maxTurn);
+    const nextAngle = currentAngle + turn;
+    const speed = Math.hypot(bullet.vx, bullet.vy);
+    bullet.vx = Math.cos(nextAngle) * speed;
+    bullet.vy = Math.sin(nextAngle) * speed;
   }
 
   private checkWorldBoundsHit(bullet: SimProjectile, worldSize: number): boolean {
@@ -1739,7 +2223,195 @@ export class GameSimulation {
     return false;
   }
 
-  private checkZombieHits(bullet: SimProjectile): boolean {
+  private rollProjectileHitDamage(
+    bullet: SimProjectile,
+    baseStyle: DamageEventStyle,
+  ): { damage: number; style: DamageEventStyle } {
+    if (bullet.critStacks > 0) {
+      const critChance = Math.min(0.85, bullet.critStacks * 0.15);
+      if (this.prng.next() < critChance) {
+        const critMult = 1.5 + bullet.critStacks * 0.4;
+        return {
+          damage: Math.round(bullet.damage * critMult),
+          style: 'crit',
+        };
+      }
+    }
+    return { damage: bullet.damage, style: baseStyle };
+  }
+
+  private applyDirectDamageToZombie(
+    zombie: SimZombie,
+    amount: number,
+    ownerId: string,
+    style: DamageEventStyle,
+    knockbackPx = 0,
+    kbDirX = 0,
+    kbDirY = 0,
+  ): void {
+    if (zombie.hp <= 0 || !this.zombies.has(zombie.id)) return;
+
+    const actualDamage = Math.min(zombie.hp, amount);
+    zombie.hp -= amount;
+
+    const owner = this.players.get(ownerId);
+    if (owner) {
+      owner.damageDealt += actualDamage;
+    }
+
+    if (knockbackPx > 0 && zombie.hp > 0 && (kbDirX !== 0 || kbDirY !== 0)) {
+      zombie.x += kbDirX * knockbackPx;
+      zombie.y += kbDirY * knockbackPx;
+      resolveZombieObstaclesAndBounds(zombie, this.obstacleGrid, this.map.worldSize);
+      this.zombieGrid.update(zombie);
+    }
+
+    this.events.push({
+      kind: 'hit',
+      x: Math.round(zombie.x),
+      y: Math.round(zombie.y),
+      amount: Math.round(amount),
+      style,
+      targetId: zombie.id,
+    });
+
+    if (zombie.hp <= 0) {
+      this.handleZombieKilled(zombie, ownerId);
+    }
+  }
+
+  private applyDirectDamageToEnemyPlayer(
+    target: SimPlayer,
+    amount: number,
+    ownerId: string,
+    style: DamageEventStyle,
+    knockbackPx = 0,
+    kbDirX = 0,
+    kbDirY = 0,
+  ): void {
+    if (target.lifeState !== 'alive') return;
+    if (target.dashTimeRemainingSec > 0 || target.invulnTimerSec > 0) return;
+
+    const owner = this.players.get(ownerId);
+    const prevHp = target.hp + target.shield;
+    const eliminated = this.damagePlayer(target, amount, style);
+    if (owner) {
+      owner.damageDealt += Math.min(prevHp, amount);
+    }
+
+    if (knockbackPx > 0 && !eliminated && (kbDirX !== 0 || kbDirY !== 0)) {
+      target.x += kbDirX * knockbackPx;
+      target.y += kbDirY * knockbackPx;
+      this.resolvePlayerObstaclesAndBounds(target);
+      this.playerGrid.update(target);
+    }
+
+    if (eliminated) {
+      if (owner) {
+        owner.playerKills += 1;
+      }
+      this.events.push({
+        kind: 'kill',
+        x: Math.round(target.x),
+        y: Math.round(target.y),
+        victimId: target.id,
+        victimName: target.nickname,
+        killerId: ownerId,
+        killerName: owner?.nickname,
+        isPlayerKill: true,
+      });
+    }
+  }
+
+  private triggerExplosiveSplash(
+    bullet: SimProjectile,
+    hitDamage: number,
+    struckTargetKey: string,
+    pvpEnabled: boolean,
+  ): void {
+    const splashDamage = Math.max(
+      1,
+      Math.round(hitDamage * (0.35 + 0.12 * (bullet.explosiveStacks - 1))),
+    );
+
+    this.events.push({
+      kind: 'explosion',
+      x: Math.round(bullet.x),
+      y: Math.round(bullet.y),
+      radius: EXPLOSIVE_ROUNDS_RADIUS,
+      color: COLORS.playerAmber,
+    });
+
+    const zombieCandidates = this.zombieGrid.queryCircle(
+      bullet.x,
+      bullet.y,
+      EXPLOSIVE_ROUNDS_RADIUS,
+      this.splashZombieScratch,
+    );
+    for (const other of zombieCandidates) {
+      if (other.hp <= 0) continue;
+      if (`z:${other.id}` === struckTargetKey) continue;
+      this.applyDirectDamageToZombie(other, splashDamage, bullet.ownerId, 'normal');
+    }
+
+    if (pvpEnabled) {
+      const playerCandidates = this.playerGrid.queryCircle(
+        bullet.x,
+        bullet.y,
+        EXPLOSIVE_ROUNDS_RADIUS,
+        this.splashPlayerScratch,
+      );
+      for (const other of playerCandidates) {
+        if (other.id === bullet.ownerId || other.id === struckTargetKey) continue;
+        if (other.lifeState !== 'alive') continue;
+        this.applyDirectDamageToEnemyPlayer(other, splashDamage, bullet.ownerId, 'pvp');
+      }
+    }
+  }
+
+  private spawnSplitShards(bullet: SimProjectile, struckTargetKey: string): void {
+    const shardDamage = Math.max(
+      1,
+      Math.round(bullet.damage * (0.45 + 0.1 * (bullet.splitStacks - 1))),
+    );
+    const baseAngle = Math.atan2(bullet.vy, bullet.vx);
+    const speed = Math.hypot(bullet.vx, bullet.vy);
+    const shardRadius = Math.max(3, Math.round(bullet.radius * 0.75));
+    const shardRange = Math.max(200, bullet.remainingRange);
+
+    for (const offset of [-SPLIT_SHOT_ANGLE_RAD, SPLIT_SHOT_ANGLE_RAD]) {
+      const a = baseAngle + offset;
+      const shard: SimProjectile = {
+        id: this.nextBulletId++,
+        ownerId: bullet.ownerId,
+        faction: bullet.faction,
+        x: bullet.x,
+        y: bullet.y,
+        vx: Math.cos(a) * speed,
+        vy: Math.sin(a) * speed,
+        radius: shardRadius,
+        damage: shardDamage,
+        color: bullet.color,
+        remainingRange: shardRange,
+        pierceRemaining: 0,
+        ricochetRemaining: bullet.ricochetRemaining,
+        knockback: bullet.knockback * 0.5,
+        slowFactor: bullet.slowFactor,
+        slowDurationSec: bullet.slowDurationSec,
+        hitTargetIds: new Set<string>([struckTargetKey]),
+        homingStacks: bullet.homingStacks,
+        explosiveStacks: 0,
+        splitStacks: 0,
+        critStacks: bullet.critStacks,
+        isSplitChild: true,
+      };
+      if (!this.checkObstacleHit(shard)) {
+        this.spawnedSplitProjectiles.push(shard);
+      }
+    }
+  }
+
+  private checkZombieHits(bullet: SimProjectile, pvpEnabled: boolean): boolean {
     const candidates = this.zombieGrid.queryCircle(
       bullet.x,
       bullet.y,
@@ -1762,15 +2434,9 @@ export class GameSimulation {
       }
 
       bullet.hitTargetIds.add(targetKey);
-      const actualDamage = Math.min(zombie.hp, bullet.damage);
-      zombie.hp -= bullet.damage;
+      const hitRoll = this.rollProjectileHitDamage(bullet, 'normal');
 
-      const owner = this.players.get(bullet.ownerId);
-      if (owner) {
-        owner.damageDealt += actualDamage;
-      }
-
-      if (bullet.knockback > 0 && zombie.hp > 0) {
+      if (bullet.knockback > 0 && zombie.hp - hitRoll.damage > 0) {
         const dir = normalize(bullet.vx, bullet.vy);
         const kbScale = zombie.archetype === 'brute' || zombie.isBoss ? 0.35 : 1.0;
         const pushDist = clamp(
@@ -1786,22 +2452,25 @@ export class GameSimulation {
         }
       }
 
-      if (bullet.slowDurationSec > 0 && zombie.hp > 0) {
+      if (bullet.slowDurationSec > 0 && zombie.hp - hitRoll.damage > 0) {
         zombie.slowFactor = Math.min(zombie.slowFactor, bullet.slowFactor);
         zombie.slowTimerSec = Math.max(zombie.slowTimerSec, bullet.slowDurationSec);
       }
 
-      this.events.push({
-        kind: 'hit',
-        x: Math.round(zombie.x),
-        y: Math.round(zombie.y),
-        amount: Math.round(bullet.damage),
-        style: 'normal',
-        targetId: zombie.id,
-      });
+      this.applyDirectDamageToZombie(
+        zombie,
+        hitRoll.damage,
+        bullet.ownerId,
+        hitRoll.style,
+      );
 
-      if (zombie.hp <= 0) {
-        this.handleZombieKilled(zombie, bullet.ownerId);
+      if (bullet.explosiveStacks > 0) {
+        this.triggerExplosiveSplash(bullet, hitRoll.damage, targetKey, pvpEnabled);
+      }
+
+      if (!bullet.isSplitChild && bullet.splitStacks > 0) {
+        this.spawnSplitShards(bullet, targetKey);
+        bullet.splitStacks = 0;
       }
 
       if (bullet.pierceRemaining > 0) {
@@ -1820,6 +2489,8 @@ export class GameSimulation {
     this.zombieGrid.remove(zombie);
     this.zombies.delete(zombie.id);
     zombie.hp = 0;
+
+    this.spawnZombieXpOrbs(zombie);
 
     const killer = this.players.get(killerId);
     if (killer) {
@@ -1860,6 +2531,46 @@ export class GameSimulation {
     if (zombie.archetype === 'bloater') {
       this.detonateBloater(zombie);
     }
+  }
+
+  private spawnZombieXpOrbs(zombie: SimZombie): void {
+    if (zombie.xpValue <= 0) return;
+
+    const minBound = XP_ORB_RADIUS + 4;
+    const maxBound = Math.max(minBound + 4, this.map.worldSize - XP_ORB_RADIUS - 4);
+
+    if (zombie.isBoss || zombie.isMiniBoss) {
+      const gemCount = 6;
+      const baseValue = Math.floor(zombie.xpValue / gemCount);
+      const remainder = zombie.xpValue % gemCount;
+      for (let i = 0; i < gemCount; i++) {
+        const value = baseValue + (i < remainder ? 1 : 0);
+        if (value <= 0) continue;
+        const angle = (i * Math.PI * 2) / gemCount;
+        const ox = clamp(zombie.x + Math.cos(angle) * 24, minBound, maxBound);
+        const oy = clamp(zombie.y + Math.sin(angle) * 24, minBound, maxBound);
+        const orb: SimXpOrb = {
+          id: this.nextXpOrbId++,
+          x: ox,
+          y: oy,
+          radius: XP_ORB_RADIUS,
+          value,
+        };
+        this.xpOrbs.set(orb.id, orb);
+        this.xpOrbGrid.insert(orb);
+      }
+      return;
+    }
+
+    const orb: SimXpOrb = {
+      id: this.nextXpOrbId++,
+      x: clamp(zombie.x, minBound, maxBound),
+      y: clamp(zombie.y, minBound, maxBound),
+      radius: XP_ORB_RADIUS,
+      value: zombie.xpValue,
+    };
+    this.xpOrbs.set(orb.id, orb);
+    this.xpOrbGrid.insert(orb);
   }
 
   private detonateBloater(zombie: SimZombie): void {
@@ -1964,12 +2675,7 @@ export class GameSimulation {
       }
 
       bullet.hitTargetIds.add(target.id);
-      const owner = this.players.get(bullet.ownerId);
-      const prevHp = target.hp + target.shield;
-      const eliminated = this.damagePlayer(target, bullet.damage, 'pvp');
-      if (owner) {
-        owner.damageDealt += Math.min(prevHp, bullet.damage);
-      }
+      const hitRoll = this.rollProjectileHitDamage(bullet, 'pvp');
 
       if (bullet.knockback > 0) {
         const dir = normalize(bullet.vx, bullet.vy);
@@ -1991,20 +2697,20 @@ export class GameSimulation {
         target.slowTimerSec = Math.max(target.slowTimerSec, bullet.slowDurationSec);
       }
 
-      if (eliminated) {
-        if (owner) {
-          owner.playerKills += 1;
-        }
-        this.events.push({
-          kind: 'kill',
-          x: Math.round(target.x),
-          y: Math.round(target.y),
-          victimId: target.id,
-          victimName: target.nickname,
-          killerId: bullet.ownerId,
-          killerName: owner?.nickname,
-          isPlayerKill: true,
-        });
+      this.applyDirectDamageToEnemyPlayer(
+        target,
+        hitRoll.damage,
+        bullet.ownerId,
+        hitRoll.style,
+      );
+
+      if (bullet.explosiveStacks > 0) {
+        this.triggerExplosiveSplash(bullet, hitRoll.damage, target.id, true);
+      }
+
+      if (!bullet.isSplitChild && bullet.splitStacks > 0) {
+        this.spawnSplitShards(bullet, target.id);
+        bullet.splitStacks = 0;
       }
 
       if (bullet.pierceRemaining > 0) {

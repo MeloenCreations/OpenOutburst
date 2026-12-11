@@ -1229,6 +1229,26 @@ body {
   color: #fda4af;
 }
 
+.hud-vitals-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hud-level-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: var(--accent-cyan);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.2);
+}
+
 .hud-meter {
   display: flex;
   flex-direction: column;
@@ -1291,6 +1311,280 @@ body {
 .hud-dash-fill.is-ready {
   background: linear-gradient(90deg, var(--accent-electric), var(--accent-cyan));
   box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+}
+
+.hud-shield-value {
+  color: #7dd3fc;
+}
+
+.hud-shield-fill {
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.48);
+}
+
+.hud-xp-value {
+  color: #a7f3d0;
+}
+
+.hud-xp-track {
+  height: 7px;
+}
+
+.hud-xp-fill {
+  background: linear-gradient(90deg, #10b981, #22d3ee);
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.42);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Non-Blocking Bottom-Center Upgrade Card Dock                              */
+/* ------------------------------------------------------------------------- */
+
+@keyframes upgradeQueuePulse {
+  0%,
+  100% {
+    box-shadow: 0 0 10px rgba(251, 191, 36, 0.35);
+    border-color: rgba(251, 191, 36, 0.75);
+  }
+  50% {
+    box-shadow: 0 0 20px rgba(251, 191, 36, 0.8);
+    border-color: rgba(253, 224, 71, 0.98);
+  }
+}
+
+.hud-upgrade-dock {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 25;
+  width: min(590px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.hud-upgrade-header {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(13, 17, 23, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.52);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.hud-upgrade-title {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #e0f2fe;
+}
+
+.hud-upgrade-queue-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(251, 191, 36, 0.2);
+  border: 1px solid rgba(251, 191, 36, 0.8);
+  color: #fde68a;
+  animation: upgradeQueuePulse 1.15s ease-in-out infinite;
+}
+
+.hud-upgrade-cards {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  pointer-events: none;
+}
+
+.upgrade-card {
+  pointer-events: auto;
+  cursor: pointer;
+  text-align: left;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: rgba(15, 21, 30, 0.92);
+  border: 1px solid var(--border-strong);
+  color: var(--text-main);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  backdrop-filter: blur(8px);
+  transition:
+    transform 100ms ease,
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    background 120ms ease;
+}
+
+.upgrade-card:hover {
+  transform: translateY(-3px);
+  background: rgba(22, 31, 45, 0.96);
+}
+
+.upgrade-card:active {
+  transform: translateY(-1px);
+}
+
+.upgrade-card.rarity-common {
+  border-color: rgba(148, 163, 184, 0.65);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.58), 0 0 14px rgba(148, 163, 184, 0.16);
+}
+
+.upgrade-card.rarity-common:hover {
+  border-color: #cbd5e1;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65), 0 0 20px rgba(148, 163, 184, 0.3);
+}
+
+.upgrade-card.rarity-rare {
+  border-color: rgba(56, 189, 248, 0.72);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.58), 0 0 18px rgba(56, 189, 248, 0.22);
+}
+
+.upgrade-card.rarity-rare:hover {
+  border-color: #7dd3fc;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65), 0 0 26px rgba(56, 189, 248, 0.4);
+}
+
+.upgrade-card.rarity-epic {
+  border-color: rgba(192, 132, 252, 0.76);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.58), 0 0 18px rgba(192, 132, 252, 0.25);
+}
+
+.upgrade-card.rarity-epic:hover {
+  border-color: #e9d5ff;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65), 0 0 26px rgba(192, 132, 252, 0.44);
+}
+
+.upgrade-card.rarity-legendary {
+  border-color: rgba(251, 191, 36, 0.85);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6), 0 0 22px rgba(251, 191, 36, 0.3);
+}
+
+.upgrade-card.rarity-legendary:hover {
+  border-color: #fde047;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.68), 0 0 30px rgba(251, 191, 36, 0.52);
+}
+
+.upgrade-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.upgrade-card-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.upgrade-keycap {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(13, 17, 23, 0.92);
+  border: 1px solid var(--border-strong);
+  color: var(--text-main);
+}
+
+.upgrade-icon-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-main);
+}
+
+.upgrade-rarity-tag {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.upgrade-card.rarity-common .upgrade-rarity-tag {
+  color: #cbd5e1;
+}
+
+.upgrade-card.rarity-rare .upgrade-rarity-tag {
+  color: #38bdf8;
+}
+
+.upgrade-card.rarity-epic .upgrade-rarity-tag {
+  color: #c084fc;
+}
+
+.upgrade-card.rarity-legendary .upgrade-rarity-tag {
+  color: #fbbf24;
+}
+
+.upgrade-card-title {
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.2;
+  color: var(--text-main);
+}
+
+.upgrade-card-desc {
+  font-size: 11px;
+  line-height: 1.32;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  flex: 1;
+}
+
+.upgrade-stat-pill {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(13, 17, 23, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+}
+
+.upgrade-card.rarity-common .upgrade-stat-pill {
+  border-color: rgba(148, 163, 184, 0.5);
+  color: #e2e8f0;
+}
+
+.upgrade-card.rarity-rare .upgrade-stat-pill {
+  border-color: rgba(56, 189, 248, 0.6);
+  color: #bae6fd;
+}
+
+.upgrade-card.rarity-epic .upgrade-stat-pill {
+  border-color: rgba(192, 132, 252, 0.65);
+  color: #f3e8ff;
+}
+
+.upgrade-card.rarity-legendary .upgrade-stat-pill {
+  border-color: rgba(251, 191, 36, 0.75);
+  color: #fef08a;
 }
 
 .hud-bottom-right {

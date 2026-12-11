@@ -19,6 +19,7 @@ import {
   type JoinRoomMessage,
   type LobbyPlayerState,
   type LobbyUpdateMessage,
+  type PickUpgradeMessage,
   type RoomPhase,
   type RoomSettings,
   type ServerMessage,
@@ -140,7 +141,7 @@ export class RoomManager {
         this.handleRematch(conn);
         return;
       case 'pick_upgrade':
-        this.sendError(conn, 'INVALID_UPGRADE', 'Upgrades are not enabled in Milestone 1.2.');
+        this.handlePickUpgrade(conn, msg);
         return;
     }
   }
@@ -402,6 +403,12 @@ export class RoomManager {
       mode: room.settings.mode,
       difficulty: room.settings.difficulty,
       initialWave,
+      onUpgradeOffer: (playerId, offer) => {
+        const target = room.players.find((p) => p.id === playerId);
+        if (target) {
+          target.conn.send(offer);
+        }
+      },
     });
 
     for (const p of room.players) {
@@ -450,6 +457,22 @@ export class RoomManager {
       firing: msg.firing,
       dashPressed: msg.dashPressed,
     });
+  }
+
+  private handlePickUpgrade(conn: RoomConnection, msg: PickUpgradeMessage): void {
+    const context = this.getPlayerRoom(conn);
+    if (!context) return;
+    const { room } = context;
+
+    if (room.phase !== 'playing' || !room.sim) {
+      this.sendError(conn, 'INVALID_UPGRADE', 'Cannot pick upgrade outside an active match.');
+      return;
+    }
+
+    const result = room.sim.pickUpgrade(conn.id, msg.optionIndex);
+    if (!result.ok) {
+      this.sendError(conn, 'INVALID_UPGRADE', result.error ?? 'Invalid upgrade selection.');
+    }
   }
 
   private handleRematch(conn: RoomConnection): void {

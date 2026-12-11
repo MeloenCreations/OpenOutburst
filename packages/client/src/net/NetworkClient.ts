@@ -6,6 +6,7 @@ import type {
   RoomStateMessage,
   ServerMessage,
   SnapshotMessage,
+  UpgradeOfferMessage,
 } from '@openoutburst/shared';
 
 export interface NetworkEvents {
@@ -14,6 +15,7 @@ export interface NetworkEvents {
   onRoomState?: (msg: RoomStateMessage) => void;
   onMatchStart?: (msg: MatchStartMessage) => void;
   onSnapshot?: (msg: SnapshotMessage) => void;
+  onUpgradeOffer?: (msg: UpgradeOfferMessage) => void;
   onMatchOver?: (msg: MatchOverMessage) => void;
   onError?: (msg: ErrorMessage) => void;
   onLatency?: (ms: number) => void;
@@ -138,6 +140,9 @@ export class NetworkClient {
         break;
       case 'snapshot':
         this.events.onSnapshot?.(msg);
+        break;
+      case 'upgrade_offer':
+        this.events.onUpgradeOffer?.(msg);
         break;
       case 'match_over':
         this.events.onMatchOver?.(msg);

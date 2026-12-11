@@ -71,13 +71,19 @@ function getHitSparkColor(style: DamageEventStyle): number {
   }
 }
 
+export interface GameClientCallbacks {
+  onPickUpgrade?: (optionIndex: 0 | 1 | 2) => void;
+}
+
 export class GameClient {
   private readonly renderer: ArenaRenderer;
   private readonly network: NetworkClient;
   private readonly hud: HudUI;
+  private readonly callbacks: GameClientCallbacks;
 
   private activeMatch = false;
   private matchEnded = false;
+  private hasPendingUpgradeOffer = false;
   private localPlayerId = '';
   private mode: GameMode = 'coop';
   private difficulty: Difficulty = 'normal';
@@ -110,10 +116,16 @@ export class GameClient {
 
   private listenersAttached = false;
 
-  constructor(renderer: ArenaRenderer, network: NetworkClient, hud: HudUI) {
+  constructor(
+    renderer: ArenaRenderer,
+    network: NetworkClient,
+    hud: HudUI,
+    callbacks?: GameClientCallbacks,
+  ) {
     this.renderer = renderer;
     this.network = network;
     this.hud = hud;
+    this.callbacks = callbacks ?? {};
     this.renderer.setTickCallback((dt) => this.onFrame(dt));
   }
 
@@ -161,6 +173,7 @@ export class GameClient {
     });
 
     this.matchEnded = false;
+    this.hasPendingUpgradeOffer = false;
     this.activeMatch = true;
     this.attachInputListeners();
 
@@ -174,6 +187,7 @@ export class GameClient {
 
   public freezeForMatchOver(): void {
     this.matchEnded = true;
+    this.hasPendingUpgradeOffer = false;
     this.pressedKeys.clear();
     this.firing = false;
     this.dashLatched = false;
@@ -183,6 +197,7 @@ export class GameClient {
   public stopMatch(): void {
     this.activeMatch = false;
     this.matchEnded = false;
+    this.hasPendingUpgradeOffer = false;
     this.hasAuthoritativeSpawn = false;
     this.latestLocalSnapshot = null;
     this.latestWave = null;
@@ -202,6 +217,10 @@ export class GameClient {
 
   public setHost(isHost: boolean): void {
     this.hud.setHost(isHost);
+  }
+
+  public setUpgradeOfferActive(active: boolean): void {
+    this.hasPendingUpgradeOffer = active;
   }
 
   public onSnapshot(snapshot: SnapshotMessage): void {
@@ -244,6 +263,16 @@ export class GameClient {
         this.renderer.spawnExplosion(ev.x, ev.y, ev.radius, ev.color);
       } else if (ev.kind === 'bossTelegraph') {
         this.renderer.addTelegraph(ev);
+      } else if (ev.kind === 'pulseNova') {
+        this.renderer.spawnPulseNova(ev.x, ev.y, ev.radius, ev.color);
+      } else if (ev.kind === 'levelUp') {
+        const target =
+          ev.playerId === this.localPlayerId
+            ? this.getLocalRenderPosition()
+            : snapshot.players.find((p) => p.id === ev.playerId);
+        if (target) {
+          this.renderer.spawnLevelUpBurst(target.x, target.y);
+        }
       }
     }
   }
@@ -275,7 +304,11 @@ export class GameClient {
       dashDirY: hasPrevDashDir ? this.predictedState.dashDirY : Math.sin(authPlayer.aimAngle),
       slowFactor: 1.0,
       slowTimerSec: 0,
-      speedMultiplier: authPlayer.lifeState === 'downed' ? DOWNED_CRAWL_SPEED_MULTIPLIER : 1.0,
+      speedMultiplier:
+        authPlayer.lifeState === 'downed'
+          ? DOWNED_CRAWL_SPEED_MULTIPLIER
+          : (authPlayer.speedMultiplier ?? 1.0),
+      dashDistanceMultiplier: authPlayer.dashDistanceMultiplier ?? 1.0,
       dashMaxCooldownSec: maxDashCd,
     };
 
@@ -344,6 +377,7 @@ export class GameClient {
           players: [],
           zombies: [],
           bullets: [],
+          xpOrbs: [],
           tempHazards: [],
           mouseWorld: null,
           showReticle: false,
@@ -409,6 +443,7 @@ export class GameClient {
     const renderZombies = this.buildRenderZombies();
     const renderBullets = this.buildRenderBullets();
     const latestEntry = this.snapshotBuffer[this.snapshotBuffer.length - 1];
+    const xpOrbs = latestEntry?.snapshot.xpOrbs ?? [];
     const tempHazards = latestEntry?.snapshot.tempHazards ?? [];
 
     this.minimapTimerSec += safeDt;
@@ -436,6 +471,7 @@ export class GameClient {
         players: renderPlayers,
         zombies: renderZombies,
         bullets: renderBullets,
+        xpOrbs,
         tempHazards,
         cameraTarget,
         mouseWorld: this.lastWorldMouse,
@@ -475,7 +511,13 @@ export class GameClient {
         y: this.predictedState.y,
       };
       this.predictedState.speedMultiplier =
-        lifeState === 'downed' ? DOWNED_CRAWL_SPEED_MULTIPLIER : 1.0;
+        lifeState === 'downed'
+          ? DOWNED_CRAWL_SPEED_MULTIPLIER
+          : (this.latestLocalSnapshot?.speedMultiplier ?? 1.0);
+      this.predictedState.dashDistanceMultiplier =
+        this.latestLocalSnapshot?.dashDistanceMultiplier ?? 1.0;
+      this.predictedState.dashMaxCooldownSec =
+        this.latestLocalSnapshot?.dashMaxCooldownSec || PLAYER_DASH_COOLDOWN_SEC;
       if (!isAlive) {
         this.predictedState.dashTimeRemainingSec = 0;
       }
@@ -570,6 +612,7 @@ export class GameClient {
         isEnemy: false,
         reviveProgress: local.reviveProgress,
         bleedoutRemainingSec: local.bleedoutRemainingSec,
+        subWeapons: local.subWeapons,
       });
     }
 
@@ -615,6 +658,7 @@ export class GameClient {
           isEnemy: this.mode === 'br',
           reviveProgress: p1.reviveProgress,
           bleedoutRemainingSec: p1.bleedoutRemainingSec,
+          subWeapons: p1.subWeapons,
         });
       }
       return result;
@@ -641,6 +685,7 @@ export class GameClient {
           isEnemy: this.mode === 'br',
           reviveProgress: p.reviveProgress,
           bleedoutRemainingSec: p.bleedoutRemainingSec,
+          subWeapons: p.subWeapons,
         });
       }
     }
@@ -773,6 +818,7 @@ export class GameClient {
       slowFactor: 1.0,
       slowTimerSec: 0,
       speedMultiplier: 1.0,
+      dashDistanceMultiplier: 1.0,
       dashMaxCooldownSec: PLAYER_DASH_COOLDOWN_SEC,
     };
   }
@@ -803,6 +849,16 @@ export class GameClient {
         target.tagName === 'SELECT')
     ) {
       return;
+    }
+
+    if (!event.repeat && this.hasPendingUpgradeOffer) {
+      if (event.code === 'Digit1') {
+        this.callbacks.onPickUpgrade?.(0);
+      } else if (event.code === 'Digit2') {
+        this.callbacks.onPickUpgrade?.(1);
+      } else if (event.code === 'Digit3') {
+        this.callbacks.onPickUpgrade?.(2);
+      }
     }
 
     this.pressedKeys.add(event.code);

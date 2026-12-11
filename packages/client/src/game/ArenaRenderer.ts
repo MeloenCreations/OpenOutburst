@@ -3,6 +3,7 @@ import {
   BOSS_DEFS,
   COLORS,
   COOP_REVIVE_RADIUS,
+  MAX_SUB_WEAPON_LEVEL,
   PLAYER_HITBOX_RADIUS,
   PLAYER_VISUAL_RADIUS,
   SPATIAL_CELL_SIZE,
@@ -20,6 +21,8 @@ import {
   type ProjectileFaction,
   type RectObstacle,
   type SimEvent,
+  type SnapshotXpOrb,
+  type SubWeaponId,
   type Vec2,
   type WeaponId,
   type ZombieArchetype,
@@ -41,6 +44,7 @@ export interface RenderPlayerState {
   isEnemy?: boolean;
   reviveProgress?: number;
   bleedoutRemainingSec?: number;
+  subWeapons?: readonly { id: SubWeaponId; level: number }[];
 }
 
 export interface RenderZombieState {
@@ -79,6 +83,7 @@ export interface RenderFrameState {
   players: readonly RenderPlayerState[];
   zombies: readonly RenderZombieState[];
   bullets: readonly RenderBulletState[];
+  xpOrbs?: readonly SnapshotXpOrb[];
   tempHazards?: readonly MapHazard[];
   cameraTarget?: Vec2 | null;
   mouseWorld: Vec2 | null;
@@ -89,6 +94,10 @@ interface PooledPlayerRig {
   container: Container;
   reviveZoneRing: Graphics;
   reviveProgressArc: Graphics;
+  shieldHalo: Graphics;
+  subWeaponGroup: Container;
+  sawblades: Graphics[];
+  droneGraphic: Graphics;
   hullGroup: Container;
   dashAura: Graphics;
   bodyGraphic: Graphics;
@@ -104,6 +113,13 @@ interface PooledPlayerRig {
   lastIsLocal: boolean;
   lastNickname: string;
   lastReviveProgress: number;
+}
+
+interface PooledXpOrb {
+  container: Container;
+  halo: Graphics;
+  gem: Graphics;
+  core: Graphics;
 }
 
 interface PooledZombieRig {
@@ -199,6 +215,10 @@ const RAIL_BASE_HALF_WIDTH = 3.5;
 const TEMP_HAZARD_BASE_RADIUS = 60;
 const SHOCKWAVE_BASE_RADIUS = 42;
 const MAX_ACTIVE_TELEGRAPHS = 64;
+const SAWBLADE_ORBIT_RADIUS = 74;
+const DRONE_ORBIT_RADIUS = 46;
+const MAX_POOLED_SAWBLADES = Math.max(8, 2 + MAX_SUB_WEAPON_LEVEL);
+const XP_ORB_HIGH_VALUE_THRESHOLD = 30;
 
 const NAMEPLATE_STYLE = new TextStyle({
   fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
@@ -224,6 +244,7 @@ export class ArenaRenderer {
   private readonly decalLayer = new Container();
   private readonly obstacleLayer = new Container();
   private readonly telegraphLayer = new Container();
+  private readonly xpLayer = new Container();
   private readonly afterimageLayer = new Container();
   private readonly entityLayer = new Container();
   private readonly bulletLayer = new Container();
@@ -246,6 +267,7 @@ export class ArenaRenderer {
   private readonly freeZombieRigs: PooledZombieRig[] = [];
 
   private readonly bulletPool: PooledBullet[] = [];
+  private readonly xpOrbPool: PooledXpOrb[] = [];
   private readonly tempHazardPool: PooledTempHazard[] = [];
   private readonly telegraphPool: Graphics[] = [];
   private readonly activeTelegraphs: ActiveTelegraph[] = [];
@@ -284,6 +306,7 @@ export class ArenaRenderer {
       this.decalLayer,
       this.obstacleLayer,
       this.telegraphLayer,
+      this.xpLayer,
       this.afterimageLayer,
       this.entityLayer,
       this.bulletLayer,
@@ -349,6 +372,10 @@ export class ArenaRenderer {
     for (const bullet of this.bulletPool) {
       bullet.inUse = false;
       bullet.container.visible = false;
+    }
+
+    for (const orb of this.xpOrbPool) {
+      orb.container.visible = false;
     }
 
     for (const hazard of this.tempHazardPool) {
@@ -439,6 +466,7 @@ export class ArenaRenderer {
 
     this.syncTempHazards(state.tempHazards ?? []);
     this.stepAndDrawTelegraphs(safeDt);
+    this.syncXpOrbs(state.xpOrbs ?? []);
     this.syncZombies(state.zombies);
     this.syncPlayers(state.players, safeDt);
     this.syncBullets(state.bullets);
@@ -529,6 +557,110 @@ export class ArenaRenderer {
       spark.graphic.tint = i % 3 === 0 ? 0xffffff : color;
       spark.graphic.alpha = 1;
       spark.graphic.scale.set(1.1 + Math.random() * 0.8);
+    }
+  }
+
+  public spawnPulseNova(x: number, y: number, radius: number, color: number): void {
+    const safeRadius = Math.max(40, radius);
+    const outerWave = this.acquireShockwave();
+    if (outerWave) {
+      outerWave.active = true;
+      outerWave.ageSec = 0;
+      outerWave.lifetimeSec = 0.34;
+      outerWave.targetScale = safeRadius / SHOCKWAVE_BASE_RADIUS;
+      outerWave.graphic.visible = true;
+      outerWave.graphic.position.set(x, y);
+      outerWave.graphic.tint = color;
+      outerWave.graphic.alpha = 0.96;
+      outerWave.graphic.scale.set(outerWave.targetScale * 0.18);
+    }
+
+    const innerWave = this.acquireShockwave();
+    if (innerWave) {
+      innerWave.active = true;
+      innerWave.ageSec = 0;
+      innerWave.lifetimeSec = 0.24;
+      innerWave.targetScale = (safeRadius * 0.72) / SHOCKWAVE_BASE_RADIUS;
+      innerWave.graphic.visible = true;
+      innerWave.graphic.position.set(x, y);
+      innerWave.graphic.tint = 0xe0f2fe;
+      innerWave.graphic.alpha = 0.85;
+      innerWave.graphic.scale.set(innerWave.targetScale * 0.22);
+    }
+
+    const sparkCount = clamp(Math.round(safeRadius / 9), 12, 22);
+    for (let i = 0; i < sparkCount; i++) {
+      const spark = this.acquireSpark();
+      if (!spark) {
+        break;
+      }
+      const angle = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.25;
+      const speed = 210 + Math.random() * (safeRadius * 1.9);
+      spark.active = true;
+      spark.x = x;
+      spark.y = y;
+      spark.vx = Math.cos(angle) * speed;
+      spark.vy = Math.sin(angle) * speed;
+      spark.ageSec = 0;
+      spark.lifetimeSec = 0.2 + Math.random() * 0.14;
+      spark.graphic.visible = true;
+      spark.graphic.position.set(x, y);
+      spark.graphic.rotation = angle;
+      spark.graphic.tint = i % 2 === 0 ? color : 0xe0f2fe;
+      spark.graphic.alpha = 1;
+      spark.graphic.scale.set(1.0 + Math.random() * 0.65);
+    }
+  }
+
+  public spawnLevelUpBurst(x: number, y: number): void {
+    const goldRing = this.acquireShockwave();
+    if (goldRing) {
+      goldRing.active = true;
+      goldRing.ageSec = 0;
+      goldRing.lifetimeSec = 0.42;
+      goldRing.targetScale = 112 / SHOCKWAVE_BASE_RADIUS;
+      goldRing.graphic.visible = true;
+      goldRing.graphic.position.set(x, y);
+      goldRing.graphic.tint = COLORS.playerAmber;
+      goldRing.graphic.alpha = 0.96;
+      goldRing.graphic.scale.set(goldRing.targetScale * 0.2);
+    }
+
+    const cyanRing = this.acquireShockwave();
+    if (cyanRing) {
+      cyanRing.active = true;
+      cyanRing.ageSec = 0;
+      cyanRing.lifetimeSec = 0.3;
+      cyanRing.targetScale = 74 / SHOCKWAVE_BASE_RADIUS;
+      cyanRing.graphic.visible = true;
+      cyanRing.graphic.position.set(x, y);
+      cyanRing.graphic.tint = COLORS.playerCyan;
+      cyanRing.graphic.alpha = 0.9;
+      cyanRing.graphic.scale.set(cyanRing.targetScale * 0.22);
+    }
+
+    const sparkCount = 20;
+    for (let i = 0; i < sparkCount; i++) {
+      const spark = this.acquireSpark();
+      if (!spark) {
+        break;
+      }
+      const angle = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.2;
+      const speed = 175 + Math.random() * 215;
+      spark.active = true;
+      spark.x = x;
+      spark.y = y;
+      spark.vx = Math.cos(angle) * speed;
+      spark.vy = Math.sin(angle) * speed;
+      spark.ageSec = 0;
+      spark.lifetimeSec = 0.28 + Math.random() * 0.16;
+      spark.graphic.visible = true;
+      spark.graphic.position.set(x, y);
+      spark.graphic.rotation = angle;
+      spark.graphic.tint =
+        i % 3 === 0 ? COLORS.playerAmber : i % 3 === 1 ? COLORS.playerCyan : 0xffffff;
+      spark.graphic.alpha = 1;
+      spark.graphic.scale.set(1.15 + Math.random() * 0.7);
     }
   }
 
@@ -689,6 +821,46 @@ export class ArenaRenderer {
 
     for (let i = idx; i < this.tempHazardPool.length; i++) {
       const pooled = this.tempHazardPool[i];
+      if (pooled && pooled.container.visible) {
+        pooled.container.visible = false;
+      }
+    }
+  }
+
+  private syncXpOrbs(orbs: readonly SnapshotXpOrb[]): void {
+    let idx = 0;
+    for (const orb of orbs) {
+      let pooled = this.xpOrbPool[idx];
+      if (!pooled) {
+        pooled = this.createPooledXpOrb();
+        this.xpOrbPool.push(pooled);
+      }
+      idx++;
+
+      const isHighValue = orb.value >= XP_ORB_HIGH_VALUE_THRESHOLD;
+      const phase = this.animTimeSec * 4.6 + orb.id * 0.73;
+      const bobY = Math.sin(phase) * 2.4;
+      const pulse = 1 + 0.1 * Math.sin(phase * 1.35);
+      const baseScale = isHighValue ? 1.34 : 0.96;
+
+      pooled.container.visible = true;
+      pooled.container.position.set(orb.x, orb.y + bobY);
+      pooled.container.scale.set(baseScale * pulse);
+      pooled.halo.alpha = 0.42 + 0.18 * Math.sin(phase * 1.35);
+
+      if (isHighValue) {
+        pooled.halo.tint = 0xfbbf24;
+        pooled.gem.tint = 0xfde047;
+        pooled.core.tint = 0xffffff;
+      } else {
+        pooled.halo.tint = 0x22d3ee;
+        pooled.gem.tint = 0x34d399;
+        pooled.core.tint = 0xecfeff;
+      }
+    }
+
+    for (let i = idx; i < this.xpOrbPool.length; i++) {
+      const pooled = this.xpOrbPool[i];
       if (pooled && pooled.container.visible) {
         pooled.container.visible = false;
       }
@@ -1044,8 +1216,17 @@ export class ArenaRenderer {
       }
 
       const isDowned = player.lifeState === 'downed';
+      const isAlive = player.lifeState === 'alive';
       rig.dashAura.visible = !isDowned && player.dashing;
-      rig.hitboxDot.visible = player.isLocal && player.lifeState === 'alive';
+      rig.hitboxDot.visible = player.isLocal && isAlive;
+
+      const showShieldHalo = !isDowned && player.shield > 0;
+      rig.shieldHalo.visible = showShieldHalo;
+      if (showShieldHalo) {
+        rig.shieldHalo.alpha = 0.78 + 0.22 * Math.sin(this.animTimeSec * 5.5);
+      }
+
+      this.syncPlayerSubWeapons(rig, player, isAlive);
 
       if (isDowned) {
         rig.container.alpha = 0.72;
@@ -1296,6 +1477,10 @@ export class ArenaRenderer {
       this.bulletPool.push(this.createPooledBullet());
     }
 
+    for (let i = 0; i < 64; i++) {
+      this.xpOrbPool.push(this.createPooledXpOrb());
+    }
+
     for (let i = 0; i < 16; i++) {
       this.tempHazardPool.push(this.createPooledTempHazard());
     }
@@ -1343,7 +1528,7 @@ export class ArenaRenderer {
       });
     }
 
-    for (let i = 0; i < 160; i++) {
+    for (let i = 0; i < 200; i++) {
       const g = new Graphics();
       g.roundRect(-5, -1.5, 10, 3, 1.5).fill({ color: 0xffffff, alpha: 1 });
       g.blendMode = 'add';
@@ -1361,7 +1546,7 @@ export class ArenaRenderer {
       });
     }
 
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < 32; i++) {
       const g = new Graphics();
       g.circle(0, 0, SHOCKWAVE_BASE_RADIUS)
         .fill({ color: 0xffffff, alpha: 0.22 })
@@ -1377,6 +1562,29 @@ export class ArenaRenderer {
         targetScale: 1,
       });
     }
+  }
+
+  private createPooledXpOrb(): PooledXpOrb {
+    const container = new Container();
+    container.visible = false;
+
+    const halo = new Graphics();
+    halo.circle(0, 0, 11).fill({ color: 0xffffff, alpha: 0.48 });
+    halo.blendMode = 'add';
+
+    const gem = new Graphics();
+    gem
+      .poly([0, -7.5, 5.5, 0, 0, 7.5, -5.5, 0], true)
+      .fill({ color: 0xffffff, alpha: 0.96 })
+      .stroke({ color: 0xffffff, width: 1.2, alpha: 0.9 });
+
+    const core = new Graphics();
+    core.poly([0, -4, 2.8, 0, 0, 4, -2.8, 0], true).fill({ color: 0xffffff, alpha: 0.96 });
+
+    container.addChild(halo, gem, core);
+    this.xpLayer.addChild(container);
+
+    return { container, halo, gem, core };
   }
 
   private createPooledTempHazard(): PooledTempHazard {
@@ -1962,6 +2170,27 @@ export class ArenaRenderer {
     const reviveProgressArc = new Graphics();
     reviveProgressArc.visible = false;
 
+    const shieldHalo = new Graphics();
+    shieldHalo
+      .circle(0, 0, PLAYER_VISUAL_RADIUS + 4.5)
+      .fill({ color: 0x38bdf8, alpha: 0.1 })
+      .stroke({ color: 0x38bdf8, width: 2.2, alpha: 0.88 });
+    shieldHalo.blendMode = 'add';
+    shieldHalo.visible = false;
+
+    const subWeaponGroup = new Container();
+    const sawblades: Graphics[] = [];
+    for (let i = 0; i < MAX_POOLED_SAWBLADES; i++) {
+      const blade = this.createSawbladeGraphic();
+      blade.visible = false;
+      subWeaponGroup.addChild(blade);
+      sawblades.push(blade);
+    }
+
+    const droneGraphic = this.createDroneGraphic();
+    droneGraphic.visible = false;
+    subWeaponGroup.addChild(droneGraphic);
+
     const hullGroup = new Container();
     const dashAura = new Graphics();
     dashAura
@@ -2009,13 +2238,25 @@ export class ArenaRenderer {
     shieldBarFill.visible = false;
 
     hudGroup.addChild(nameText, hpBarBg, hpBarFill, shieldBarFill);
-    container.addChild(reviveZoneRing, reviveProgressArc, hullGroup, hitboxDot, hudGroup);
+    container.addChild(
+      reviveZoneRing,
+      reviveProgressArc,
+      shieldHalo,
+      subWeaponGroup,
+      hullGroup,
+      hitboxDot,
+      hudGroup,
+    );
     this.entityLayer.addChild(container);
 
     return {
       container,
       reviveZoneRing,
       reviveProgressArc,
+      shieldHalo,
+      subWeaponGroup,
+      sawblades,
+      droneGraphic,
       hullGroup,
       dashAura,
       bodyGraphic,
@@ -2032,6 +2273,90 @@ export class ArenaRenderer {
       lastNickname: '',
       lastReviveProgress: -1,
     };
+  }
+
+  private createSawbladeGraphic(): Graphics {
+    const blade = new Graphics();
+    blade.circle(0, 0, 12.5).fill({ color: 0x38bdf8, alpha: 0.2 });
+
+    const teeth = 6;
+    const pts: number[] = [];
+    for (let i = 0; i < teeth * 2; i++) {
+      const a = (Math.PI * i) / teeth;
+      const rad = i % 2 === 0 ? 10.5 : 6.2;
+      pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
+    }
+    blade
+      .poly(pts, true)
+      .fill({ color: 0x38bdf8, alpha: 0.92 })
+      .stroke({ color: 0xe0f2fe, width: 1.4, alpha: 0.98 });
+    blade.circle(0, 0, 3.2).fill({ color: 0xffffff, alpha: 0.98 });
+    return blade;
+  }
+
+  private createDroneGraphic(): Graphics {
+    const drone = new Graphics();
+    drone.circle(0, 0, 12).fill({ color: 0x60a5fa, alpha: 0.24 });
+    drone
+      .poly([9, 0, 0, 7, -7, 0, 0, -7], true)
+      .fill({ color: 0x1e3a8a, alpha: 0.96 })
+      .stroke({ color: 0x60a5fa, width: 2, alpha: 0.98 });
+    drone.rect(5, -1.5, 7, 3).fill({ color: 0x38bdf8, alpha: 0.96 });
+    drone.circle(0, 0, 3.2).fill({ color: 0xe0f2fe, alpha: 0.98 });
+    return drone;
+  }
+
+  private syncPlayerSubWeapons(
+    rig: PooledPlayerRig,
+    player: RenderPlayerState,
+    isAlive: boolean,
+  ): void {
+    const subWeapons = isAlive ? (player.subWeapons ?? []) : [];
+    let sawLevel = 0;
+    let hasDrone = false;
+
+    for (const sub of subWeapons) {
+      if (sub.id === 'orbiting_sawblades' && sub.level > 0) {
+        sawLevel = Math.max(sawLevel, sub.level);
+      } else if (sub.id === 'auto_turret_drone' && sub.level > 0) {
+        hasDrone = true;
+      }
+    }
+
+    const bladeCount =
+      sawLevel > 0 ? Math.min(rig.sawblades.length, 2 + sawLevel) : 0;
+    const orbitBase = this.animTimeSec * 3.4;
+
+    for (let i = 0; i < rig.sawblades.length; i++) {
+      const blade = rig.sawblades[i];
+      if (!blade) {
+        continue;
+      }
+      if (i < bladeCount) {
+        const angle = orbitBase + (Math.PI * 2 * i) / bladeCount;
+        blade.visible = true;
+        blade.position.set(
+          Math.cos(angle) * SAWBLADE_ORBIT_RADIUS,
+          Math.sin(angle) * SAWBLADE_ORBIT_RADIUS,
+        );
+        blade.rotation = this.animTimeSec * 12 + i;
+      } else {
+        blade.visible = false;
+      }
+    }
+
+    if (hasDrone) {
+      const droneOrbitAngle = -this.animTimeSec * 2.1 + 0.8;
+      const hoverBob = Math.sin(this.animTimeSec * 6.0) * 2.5;
+      rig.droneGraphic.visible = true;
+      rig.droneGraphic.position.set(
+        Math.cos(droneOrbitAngle) * DRONE_ORBIT_RADIUS,
+        Math.sin(droneOrbitAngle) * DRONE_ORBIT_RADIUS + hoverBob,
+      );
+      rig.droneGraphic.rotation = player.aimAngle;
+    } else {
+      rig.droneGraphic.visible = false;
+    }
   }
 
   private redrawPlayerRigGeometry(

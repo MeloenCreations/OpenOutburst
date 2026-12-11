@@ -11,6 +11,7 @@ import type {
   MatchOverMessage,
   ScoreState,
   SnapshotPlayer,
+  UpgradeOfferMessage,
   WaveState,
 } from '@openoutburst/shared';
 import {
@@ -23,6 +24,7 @@ import {
 export interface HudCallbacks {
   onRematch?: () => void;
   onLeaveMatch?: () => void;
+  onPickUpgrade?: (optionIndex: 0 | 1 | 2) => void;
 }
 
 export interface HudUpdateMeta {
@@ -62,6 +64,7 @@ function formatDuration(totalSec: number): string {
 export class HudUI {
   private readonly callbacks: HudCallbacks;
   private readonly hudEl: HTMLElement;
+  private readonly upgradeDockEl: HTMLElement;
   private readonly matchOverEl: HTMLElement;
 
   private roomCode = '';
@@ -101,11 +104,17 @@ export class HudUI {
   private weaponSwatch!: HTMLElement;
   private weaponNameEl!: HTMLElement;
   private weaponLvEl!: HTMLElement;
+  private playerLevelBadge!: HTMLElement;
   private lifeStateBadge!: HTMLElement;
+  private shieldMeterEl!: HTMLElement;
+  private shieldTextEl!: HTMLElement;
+  private shieldFillEl!: HTMLElement;
   private hpTextEl!: HTMLElement;
   private hpFillEl!: HTMLElement;
   private dashTextEl!: HTMLElement;
   private dashFillEl!: HTMLElement;
+  private xpTextEl!: HTMLElement;
+  private xpFillEl!: HTMLElement;
 
   // Match-over modal refs
   private matchOverRematchBtn: HTMLButtonElement | null = null;
@@ -114,6 +123,7 @@ export class HudUI {
   constructor(callbacks?: HudCallbacks) {
     this.callbacks = callbacks ?? {};
     this.hudEl = this.resolveContainer('hud-overlay', 'hud-overlay is-hidden');
+    this.upgradeDockEl = this.resolveContainer('hud-upgrade-dock', 'hud-upgrade-dock is-hidden');
     this.matchOverEl = this.resolveContainer('match-over-overlay', 'screen-overlay is-hidden');
     this.buildDom();
   }
@@ -131,6 +141,7 @@ export class HudUI {
     this.coopPill.classList.add('is-hidden');
     this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
+    this.hideUpgradeOffer();
     this.hideMatchOver();
     this.hudEl.classList.remove('is-hidden');
   }
@@ -141,6 +152,7 @@ export class HudUI {
     this.coopPill.classList.add('is-hidden');
     this.bossBarEl.classList.add('is-hidden');
     this.statusBannerEl.classList.add('is-hidden');
+    this.hideUpgradeOffer();
     this.hideMatchOver();
   }
 
@@ -274,6 +286,22 @@ export class HudUI {
       this.lifeStateBadge.classList.add('is-hidden');
     }
 
+    // Player Level Badge
+    this.playerLevelBadge.textContent = `LV ${Math.max(1, Math.floor(player.level))}`;
+
+    // Shield bar (shown when maxShield > 0 or shield > 0)
+    const maxShield = Math.max(0, Math.round(player.maxShield ?? 0));
+    const curShield = Math.max(0, Math.round(player.shield));
+    const showShield = maxShield > 0 || curShield > 0;
+    this.shieldMeterEl.classList.toggle('is-hidden', !showShield);
+    if (showShield) {
+      const shieldDenom = Math.max(1, maxShield, curShield);
+      const shieldRatio = Math.max(0, Math.min(1, curShield / shieldDenom));
+      this.shieldFillEl.style.width = `${(shieldRatio * 100).toFixed(1)}%`;
+      this.shieldTextEl.textContent =
+        maxShield > 0 ? `${curShield} / ${maxShield}` : `${curShield}`;
+    }
+
     // HP bar
     const maxHp = Math.max(1, Math.round(player.maxHp));
     const currentHp = Math.max(0, Math.round(player.hp));
@@ -299,11 +327,75 @@ export class HudUI {
       this.dashFillEl.style.width = `${(recharge * 100).toFixed(1)}%`;
       this.dashFillEl.classList.remove('is-ready');
     }
+
+    // XP progress bar
+    const xpToNext = Math.max(1, Math.round(player.xpToNext));
+    const curXp = Math.max(0, Math.round(player.xp));
+    const xpRatio = Math.max(0, Math.min(1, curXp / xpToNext));
+    this.xpFillEl.style.width = `${(xpRatio * 100).toFixed(1)}%`;
+    this.xpTextEl.textContent = `${curXp} / ${xpToNext} XP`;
+  }
+
+  showUpgradeOffer(offer: UpgradeOfferMessage): void {
+    this.upgradeDockEl.replaceChildren();
+
+    const header = el('div', 'hud-upgrade-header');
+    header.appendChild(
+      el('span', 'hud-upgrade-title', 'LEVEL UP — CHOOSE UPGRADE [1 / 2 / 3]'),
+    );
+    if (offer.queueCount > 1) {
+      header.appendChild(
+        el('span', 'hud-upgrade-queue-badge', `QUEUED: +${offer.queueCount - 1}`),
+      );
+    }
+
+    const cardsRow = el('div', 'hud-upgrade-cards');
+    const indices = [0, 1, 2] as const;
+
+    for (const index of indices) {
+      const card = offer.choices[index];
+      const cardBtn = el('button', `upgrade-card rarity-${card.rarity}`);
+      cardBtn.type = 'button';
+
+      const cardTop = el('div', 'upgrade-card-top');
+      const leftCluster = el('div', 'upgrade-card-left');
+      leftCluster.appendChild(el('span', 'upgrade-keycap', `[${index + 1}]`));
+      leftCluster.appendChild(el('span', 'upgrade-icon-badge', card.icon));
+
+      cardTop.appendChild(leftCluster);
+      cardTop.appendChild(el('span', 'upgrade-rarity-tag', card.rarity.toUpperCase()));
+
+      const titleEl = el('div', 'upgrade-card-title', card.title);
+      const descEl = el('div', 'upgrade-card-desc', card.description);
+      const statPill = el('div', 'upgrade-stat-pill', card.statDelta);
+
+      cardBtn.appendChild(cardTop);
+      cardBtn.appendChild(titleEl);
+      cardBtn.appendChild(descEl);
+      cardBtn.appendChild(statPill);
+
+      cardBtn.addEventListener('click', () => {
+        this.hideUpgradeOffer();
+        this.callbacks.onPickUpgrade?.(index);
+      });
+
+      cardsRow.appendChild(cardBtn);
+    }
+
+    this.upgradeDockEl.appendChild(header);
+    this.upgradeDockEl.appendChild(cardsRow);
+    this.upgradeDockEl.classList.remove('is-hidden');
+  }
+
+  hideUpgradeOffer(): void {
+    this.upgradeDockEl.classList.add('is-hidden');
+    this.upgradeDockEl.replaceChildren();
   }
 
   showMatchOver(msg: MatchOverMessage, isHost: boolean): void {
     this.isHost = isHost;
     this.statusBannerEl.classList.add('is-hidden');
+    this.hideUpgradeOffer();
     this.matchOverEl.replaceChildren();
 
     const shell = el('section', 'tactical-shell match-over-shell');
@@ -623,10 +715,26 @@ export class HudUI {
     weaponPill.appendChild(this.weaponNameEl);
     weaponPill.appendChild(this.weaponLvEl);
 
+    const vitalsRight = el('div', 'hud-vitals-badges');
+    this.playerLevelBadge = el('span', 'hud-level-badge', 'LV 1');
     this.lifeStateBadge = el('span', 'hud-lifestate-badge is-hidden', 'DOWNED');
+    vitalsRight.appendChild(this.lifeStateBadge);
+    vitalsRight.appendChild(this.playerLevelBadge);
 
     vitalsTop.appendChild(weaponPill);
-    vitalsTop.appendChild(this.lifeStateBadge);
+    vitalsTop.appendChild(vitalsRight);
+
+    // Shield meter (shown when overshield active or unlocked)
+    this.shieldMeterEl = el('div', 'hud-meter hud-shield-meter is-hidden');
+    const shieldHeader = el('div', 'hud-meter-header');
+    shieldHeader.appendChild(el('span', 'hud-meter-label', 'SHIELD'));
+    this.shieldTextEl = el('span', 'hud-meter-value hud-shield-value', '0 / 0');
+    shieldHeader.appendChild(this.shieldTextEl);
+    const shieldTrack = el('div', 'hud-bar-track');
+    this.shieldFillEl = el('div', 'hud-bar-fill hud-shield-fill');
+    shieldTrack.appendChild(this.shieldFillEl);
+    this.shieldMeterEl.appendChild(shieldHeader);
+    this.shieldMeterEl.appendChild(shieldTrack);
 
     // HP meter
     const hpMeter = el('div', 'hud-meter');
@@ -652,9 +760,24 @@ export class HudUI {
     dashMeter.appendChild(dashHeader);
     dashMeter.appendChild(dashTrack);
 
+    // XP progress meter
+    const xpMeter = el('div', 'hud-meter hud-xp-meter');
+    const xpHeader = el('div', 'hud-meter-header');
+    xpHeader.appendChild(el('span', 'hud-meter-label', 'EXPERIENCE'));
+    this.xpTextEl = el('span', 'hud-meter-value hud-xp-value', '0 / 45 XP');
+    xpHeader.appendChild(this.xpTextEl);
+    const xpTrack = el('div', 'hud-bar-track hud-xp-track');
+    this.xpFillEl = el('div', 'hud-bar-fill hud-xp-fill');
+    this.xpFillEl.style.width = '0%';
+    xpTrack.appendChild(this.xpFillEl);
+    xpMeter.appendChild(xpHeader);
+    xpMeter.appendChild(xpTrack);
+
     vitalsCard.appendChild(vitalsTop);
+    vitalsCard.appendChild(this.shieldMeterEl);
     vitalsCard.appendChild(hpMeter);
     vitalsCard.appendChild(dashMeter);
+    vitalsCard.appendChild(xpMeter);
     bottomLeft.appendChild(vitalsCard);
 
     // Bottom-right controls legend

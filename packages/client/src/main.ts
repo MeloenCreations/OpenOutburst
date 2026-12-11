@@ -99,6 +99,12 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  const handlePickUpgrade = (optionIndex: 0 | 1 | 2): void => {
+    hudUI.hideUpgradeOffer();
+    gameClient.setUpgradeOfferActive(false);
+    network.send({ type: 'pick_upgrade', optionIndex });
+  };
+
   hudUI = new HudUI({
     onRematch: () => {
       network.send({ type: 'rematch' });
@@ -106,6 +112,7 @@ async function bootstrap(): Promise<void> {
     onLeaveMatch: () => {
       leaveSession();
     },
+    onPickUpgrade: handlePickUpgrade,
   });
 
   network = new NetworkClient({
@@ -122,6 +129,8 @@ async function bootstrap(): Promise<void> {
       setRoomQueryParam(msg.roomCode);
 
       if (msg.phase === 'lobby') {
+        hudUI.hideUpgradeOffer();
+        gameClient.setUpgradeOfferActive(false);
         gameClient.stopMatch();
         lobbyUI.showLobby(msg);
       }
@@ -129,6 +138,7 @@ async function bootstrap(): Promise<void> {
     onMatchStart: (msg: MatchStartMessage) => {
       lobbyUI.hideAll();
       hudUI.hideMatchOver();
+      hudUI.hideUpgradeOffer();
       gameClient.startMatch(msg, {
         roomCode: currentRoomCode,
         isHost,
@@ -137,7 +147,13 @@ async function bootstrap(): Promise<void> {
     onSnapshot: (msg) => {
       gameClient.onSnapshot(msg);
     },
+    onUpgradeOffer: (msg) => {
+      hudUI.showUpgradeOffer(msg);
+      gameClient.setUpgradeOfferActive(true);
+    },
     onMatchOver: (msg) => {
+      hudUI.hideUpgradeOffer();
+      gameClient.setUpgradeOfferActive(false);
       gameClient.freezeForMatchOver();
       hudUI.showMatchOver(msg, isHost);
     },
@@ -149,7 +165,9 @@ async function bootstrap(): Promise<void> {
     },
   });
 
-  gameClient = new GameClient(renderer, network, hudUI);
+  gameClient = new GameClient(renderer, network, hudUI, {
+    onPickUpgrade: handlePickUpgrade,
+  });
 
   const searchParams = new URLSearchParams(window.location.search);
   const rawRoom = searchParams.get('room');

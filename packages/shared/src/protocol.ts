@@ -79,6 +79,7 @@ export interface SnapshotPlayer {
   hp: number;
   maxHp: number;
   shield: number;
+  maxShield?: number;
   lifeState: PlayerLifeState;
   weaponId: WeaponId;
   weaponLevel: number;
@@ -89,11 +90,14 @@ export interface SnapshotPlayer {
   dashCooldownSec: number;
   dashMaxCooldownSec: number;
   dashing: boolean;
+  speedMultiplier?: number;
+  dashDistanceMultiplier?: number;
   bleedoutRemainingSec?: number;
   reviveProgress?: number; // 0..1
   kills: number;
   playerKills: number;
   subWeapons: Array<{ id: SubWeaponId; level: number }>;
+  mods?: Record<string, number>;
 }
 
 export interface SnapshotZombie {
@@ -215,6 +219,13 @@ export type SimEvent =
   | {
       kind: 'chainLightning';
       points: Array<{ x: number; y: number }>;
+    }
+  | {
+      kind: 'pulseNova';
+      x: number;
+      y: number;
+      radius: number;
+      color: number;
     };
 
 // ---------------------------------------------------------------------------

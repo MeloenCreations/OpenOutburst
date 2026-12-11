@@ -27,6 +27,8 @@ export interface PlayerMoveState {
   slowTimerSec: number;
   /** Multiplier from upgrades (default 1.0) */
   speedMultiplier?: number;
+  /** Dash speed multiplier from Phase Thrusters (default 1.0) */
+  dashDistanceMultiplier?: number;
   /** Dash cooldown max (default PLAYER_DASH_COOLDOWN_SEC) */
   dashMaxCooldownSec?: number;
 }
@@ -115,7 +117,8 @@ export function stepPlayerMovement(
   let vy = 0;
 
   if (isDashing) {
-    const dashSpeed = baseSpeed * PLAYER_DASH_SPEED_MULTIPLIER;
+    const dashSpeed =
+      baseSpeed * PLAYER_DASH_SPEED_MULTIPLIER * (state.dashDistanceMultiplier ?? 1.0);
     vx = state.dashDirX * dashSpeed;
     vy = state.dashDirY * dashSpeed;
     state.dashTimeRemainingSec = Math.max(0, state.dashTimeRemainingSec - safeDt);
