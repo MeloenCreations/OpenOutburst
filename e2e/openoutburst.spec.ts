@@ -3,13 +3,37 @@ import { expect, test, type Page } from '@playwright/test';
 interface ErrorTracker {
   consoleErrors: string[];
   pageErrors: string[];
+  externalRequests: string[];
 }
 
-function attachErrorTracker(page: Page): ErrorTracker {
+function isLocalUrl(rawUrl: string): boolean {
+  if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:') || rawUrl.startsWith('about:')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  } catch {
+    return false;
+  }
+}
+
+async function attachOfflineAndErrorGuards(page: Page): Promise<ErrorTracker> {
   const tracker: ErrorTracker = {
     consoleErrors: [],
     pageErrors: [],
+    externalRequests: [],
   };
+
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    if (!isLocalUrl(url)) {
+      tracker.externalRequests.push(url);
+      await route.abort('internetdisconnected');
+      return;
+    }
+    await route.continue();
+  });
 
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
@@ -25,6 +49,7 @@ function attachErrorTracker(page: Page): ErrorTracker {
 }
 
 function assertZeroErrors(tracker: ErrorTracker, label: string): void {
+  expect(tracker.externalRequests, `${label} external network requests (must run 100% offline)`).toEqual([]);
   expect(tracker.consoleErrors, `${label} console errors`).toEqual([]);
   expect(tracker.pageErrors, `${label} page errors`).toEqual([]);
 }
@@ -37,7 +62,7 @@ test.describe('OpenOutburst E2E Smoke & Multiplayer Verification', () => {
   test('Co-op flow: Landing -> Create Room -> Start -> Move/Shoot/Controls with zero console errors', async ({
     page,
   }) => {
-    const errors = attachErrorTracker(page);
+    const errors = await attachOfflineAndErrorGuards(page);
 
     await page.goto('/');
     await expect(page.locator('#landing-overlay')).toBeVisible();
@@ -114,8 +139,8 @@ test.describe('OpenOutburst E2E Smoke & Multiplayer Verification', () => {
     const pageA = await contextA.newPage();
     const pageB = await contextB.newPage();
 
-    const errorsA = attachErrorTracker(pageA);
-    const errorsB = attachErrorTracker(pageB);
+    const errorsA = await attachOfflineAndErrorGuards(pageA);
+    const errorsB = await attachOfflineAndErrorGuards(pageB);
 
     try {
       // Host creates room
@@ -184,7 +209,7 @@ test.describe('OpenOutburst E2E Smoke & Multiplayer Verification', () => {
     page,
     request,
   }) => {
-    const errors = attachErrorTracker(page);
+    const errors = await attachOfflineAndErrorGuards(page);
 
     // Verify REST health & leaderboard endpoints
     const healthRes = await request.get('/health');

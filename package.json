@@ -8,6 +8,7 @@
   ],
   "scripts": {
     "dev": "npm run build -w @openoutburst/shared && concurrently -n shared,server,client -c cyan,green,magenta \"npm run dev -w @openoutburst/shared\" \"npm run dev -w @openoutburst/server\" \"npm run dev -w @openoutburst/client\"",
+    "start": "NODE_ENV=production node packages/server/dist/index.js",
     "build": "npm run build -w @openoutburst/shared && npm run build -w @openoutburst/server && npm run build -w @openoutburst/client",
     "typecheck": "npm run typecheck -w @openoutburst/shared && npm run typecheck -w @openoutburst/server && npm run typecheck -w @openoutburst/client",
     "test": "vitest run",

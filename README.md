@@ -122,15 +122,35 @@ Open **[http://localhost:5173](http://localhost:5173)** in your browser:
 - **Solo play:** Click **Create Room** (Co-op solo, or switch to **Battle Royale** which defaults to 7 AI bots) and hit **Start Match**.
 - **Local multiplayer test:** Click **Copy Invite Link** in the lobby and open that `http://localhost:5173/?room=CODE` URL in a second browser tab or window.
 
-### 3. Build, Test & Verify
+### 3. Play 100% Offline (Airplane Mode)
+
+OpenOutburst has **zero external runtime dependencies** — no CDNs, no Google Fonts, no external JS/CSS/image/audio files. Everything is bundled locally, sprites are procedurally baked to WebGL, sound effects are synthesized via Web Audio API, and a strict `Content-Security-Policy` (`default-src 'self'`) enforces offline-only assets.
+
+Before boarding (while online), install and build once:
+
+```bash
+npm install
+npm run build
+```
+
+On the plane (with Wi-Fi completely off):
+
+```bash
+npm start
+```
+
+Then open **[http://localhost:3000](http://localhost:3000)** in your browser. You can play solo Co-op, Battle Royale against up to 11 local AI bots, or even local LAN play on the same Wi-Fi hotspot — with persistent SQLite leaderboards saved locally in `./data/openoutburst.db`.
+
+### 4. Build, Test & Verify
 
 | Command | What It Does |
 |---|---|
 | `npm run dev` | Run `shared`, `server`, and `client` in watched dev mode |
+| `npm start` | Run the prebuilt single-process production server on `http://localhost:3000` (100% offline) |
 | `npm run build` | Production build (`shared` → `server` → `client`) |
 | `npm run typecheck` | Strict `tsc --noEmit` across all three packages |
 | `npm test` | Run all Vitest unit, simulation, rate-limiter, SQLite, and 300-tick stress tests |
-| `npm run test:e2e` | Run Playwright E2E tests against the production server bundle |
+| `npm run test:e2e` | Run Playwright E2E tests (enforcing zero external network requests and zero console errors) |
 
 > **First-time Playwright setup:** Before running `npm run test:e2e` on a fresh machine, build the project and download Playwright's headless Chromium browser once:
 > ```bash
