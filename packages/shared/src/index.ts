@@ -6,3 +6,5 @@ export * from './math/collision.js';
 export * from './spatial/SpatialHashGrid.js';
 export * from './map/prng.js';
 export * from './map/mapGenerator.js';
+export * from './sim/playerMovement.js';
+export * from './utils.js';

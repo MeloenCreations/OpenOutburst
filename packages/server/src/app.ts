@@ -1,4 +1,5 @@
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import path from 'node:path';
@@ -11,11 +12,13 @@ import {
   type ClientMessage,
   type ServerMessage,
 } from '@openoutburst/shared';
+import { RoomManager, type RoomConnection } from './room/RoomManager.js';
 
 export interface ServerApp {
   app: Express;
   server: Server;
   wss: WebSocketServer;
+  roomManager: RoomManager;
 }
 
 const DEFAULT_PREVIEW_SEED = 1337;
@@ -61,11 +64,13 @@ export function createServerApp(): ServerApp {
   const app = express();
   app.use(express.json());
 
+  const roomManager = new RoomManager();
+
   app.get('/health', (_req: Request, res: Response) => {
     res.status(200).json({
       ok: true,
-      rooms: 0,
-      players: 0,
+      rooms: roomManager.getRoomCount(),
+      players: roomManager.getPlayerCount(),
       tickRate: TICK_RATE,
     });
   });
@@ -102,10 +107,18 @@ export function createServerApp(): ServerApp {
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (socket: WebSocket) => {
+    const connId = randomUUID();
+    const conn: RoomConnection = {
+      id: connId,
+      send: (message: ServerMessage) => {
+        sendWsMessage(socket, message);
+      },
+    };
+
     socket.on('message', (data: RawData) => {
       const msg = parseClientMessage(data);
       if (!msg) {
-        sendWsMessage(socket, {
+        conn.send({
           type: 'error',
           code: 'INVALID_MESSAGE',
           message: 'Malformed or unknown client message.',
@@ -113,23 +126,17 @@ export function createServerApp(): ServerApp {
         return;
       }
 
-      if (msg.type === 'ping') {
-        const t = typeof msg.t === 'number' && Number.isFinite(msg.t) ? msg.t : Date.now();
-        sendWsMessage(socket, {
-          type: 'pong',
-          t,
-          serverTime: Date.now(),
-        });
-        return;
-      }
+      roomManager.handleMessage(conn, msg);
+    });
 
-      sendWsMessage(socket, {
-        type: 'error',
-        code: 'INVALID_MESSAGE',
-        message: `Message type '${msg.type}' is not enabled in Milestone 1.1.`,
-      });
+    socket.on('close', () => {
+      roomManager.handleDisconnect(connId);
     });
   });
 
-  return { app, server, wss };
+  wss.on('close', () => {
+    roomManager.disposeAll();
+  });
+
+  return { app, server, wss, roomManager };
 }
