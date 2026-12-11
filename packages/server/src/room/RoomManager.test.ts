@@ -253,7 +253,7 @@ describe('RoomManager', () => {
     expect(mgr.getRoom(roomCode)).toBeUndefined();
   });
 
-  it('starts match with deterministic map, streams 30Hz snapshots, blocks late joiners, and resets on rematch', () => {
+  it('starts match with deterministic map, allows Co-op late joiners as spectators, streams 30Hz snapshots, and resets on rematch', () => {
     vi.useFakeTimers();
     const mgr = createManager(9876);
     const host = createMockConnection('host');
@@ -296,14 +296,17 @@ describe('RoomManager', () => {
     expect(hostStart.hazards).toEqual(expectedMap.hazards);
     expect(guestStart.localPlayerId).toBe('guest');
 
-    // Late joiner rejected with MATCH_IN_PROGRESS
+    // Co-op late joiner receives match_start immediately and joins as spectator
     mgr.handleMessage(late, {
       type: 'join_room',
       roomCode,
       nickname: 'Late',
       weaponId: 'pulse_ar',
     });
-    expect((late.lastOfType('error') as ErrorMessage).code).toBe('MATCH_IN_PROGRESS');
+    const lateStart = late.lastOfType('match_start') as MatchStartMessage;
+    expect(lateStart).toBeDefined();
+    expect(lateStart.localPlayerId).toBe('late');
+    expect(late.lastOfType('error')).toBeUndefined();
 
     // Queue input & advance fake timers for 2 ticks
     mgr.handleMessage(host, {
@@ -322,7 +325,8 @@ describe('RoomManager', () => {
     expect(hostSnaps.length).toBeGreaterThanOrEqual(2);
     const latestSnap = hostSnaps[hostSnaps.length - 1]!;
     expect(latestSnap.lastSeq).toBe(7);
-    expect(latestSnap.players).toHaveLength(2);
+    expect(latestSnap.players).toHaveLength(3);
+    expect(latestSnap.players.find((p) => p.id === 'late')!.lifeState).toBe('spectating');
 
     // Non-host cannot trigger rematch
     mgr.handleMessage(guest, { type: 'rematch' });
@@ -337,6 +341,74 @@ describe('RoomManager', () => {
     const snapCountAfterRematch = host.allOfType('snapshot').length;
     vi.advanceTimersByTime(200);
     expect(host.allOfType('snapshot').length).toBe(snapCountAfterRematch);
+  });
+
+  it('blocks late joiners in Battle Royale and broadcasts match_over + allows rematch from ended phase', () => {
+    vi.useFakeTimers();
+    const mgr = createManager(5555);
+    const brHost = createMockConnection('brHost');
+    const brLate = createMockConnection('brLate');
+
+    mgr.handleMessage(brHost, {
+      type: 'create_room',
+      nickname: 'BRHost',
+      mode: 'br',
+      difficulty: 'normal',
+      botCount: 2,
+      weaponId: 'pulse_ar',
+    });
+    const brCode = brHost.lastOfType('room_state')!.roomCode;
+    mgr.handleMessage(brHost, { type: 'start_match' });
+
+    mgr.handleMessage(brLate, {
+      type: 'join_room',
+      roomCode: brCode,
+      nickname: 'BRLate',
+      weaponId: 'pulse_ar',
+    });
+    expect((brLate.lastOfType('error') as ErrorMessage).code).toBe('MATCH_IN_PROGRESS');
+
+    // Co-op full team wipe broadcasts match_over and transitions room to ended
+    const coopHost = createMockConnection('coopHost');
+    mgr.handleMessage(coopHost, {
+      type: 'create_room',
+      nickname: 'CoopHost',
+      mode: 'coop',
+      difficulty: 'normal',
+      botCount: 0,
+      weaponId: 'pulse_ar',
+    });
+    const coopCode = coopHost.lastOfType('room_state')!.roomCode;
+    mgr.handleMessage(coopHost, { type: 'start_match' });
+
+    const room = mgr.getRoom(coopCode)!;
+    const player = room.sim!.getPlayer('coopHost')!;
+    player.hp = 1;
+    // Spawn a zombie right on top of the solo player so next tick downs them -> team wipe
+    room.sim!.spawnZombie('shambler', player.x, player.y);
+
+    vi.advanceTimersByTime(Math.ceil(1000 / TICK_RATE) + 5);
+
+    expect(room.phase).toBe('ended');
+    const matchOver = coopHost.lastOfType('match_over');
+    expect(matchOver).toBeDefined();
+    expect(matchOver!.mode).toBe('coop');
+    expect(matchOver!.victory).toBe(false);
+
+    // Late joiner rejected once match has ended
+    const afterEnd = createMockConnection('afterEnd');
+    mgr.handleMessage(afterEnd, {
+      type: 'join_room',
+      roomCode: coopCode,
+      nickname: 'TooLate',
+      weaponId: 'pulse_ar',
+    });
+    expect((afterEnd.lastOfType('error') as ErrorMessage).code).toBe('MATCH_IN_PROGRESS');
+
+    // Host can trigger rematch from ended phase
+    mgr.handleMessage(coopHost, { type: 'rematch' });
+    expect(room.phase).toBe('lobby');
+    expect(coopHost.lastOfType('room_state')!.phase).toBe('lobby');
   });
 
   it('clears match tick interval cleanly when last player disconnects mid-match', () => {

@@ -208,6 +208,8 @@ export type SimEvent =
       ty?: number;
       radius?: number;
       angle?: number;
+      sweepRad?: number;
+      length?: number;
       durationSec: number;
     }
   | {
@@ -368,6 +370,7 @@ export interface SnapshotMessage {
   xpOrbs: SnapshotXpOrb[];
   pickups: SnapshotPickup[];
   supplyDrops: SnapshotSupplyDrop[];
+  tempHazards?: MapHazard[];
   events: SimEvent[];
 }
 

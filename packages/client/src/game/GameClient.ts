@@ -18,6 +18,7 @@ import {
   type PlayerMoveState,
   type SnapshotMessage,
   type SnapshotPlayer,
+  type SnapshotZombie,
   type Vec2,
 } from '@openoutburst/shared';
 import type { HudUI } from '../ui/HudUI';
@@ -26,6 +27,7 @@ import {
   ArenaRenderer,
   type RenderBulletState,
   type RenderPlayerState,
+  type RenderZombieState,
 } from './ArenaRenderer';
 
 interface BufferedSnapshot {
@@ -40,9 +42,12 @@ interface PendingInput {
 
 const SNAPSHOT_BUFFER_SIZE = 8;
 const INTERP_DELAY_MS = 80;
+const REMOTE_PLAYER_TELEPORT_THRESHOLD_PX = 260;
+const ZOMBIE_TELEPORT_THRESHOLD_PX = 220;
 const RECONCILE_SNAP_THRESHOLD_PX = 80;
 const RECONCILE_BLEND_TAU_SEC = 0.032; // ~95% blended out within ~100ms
 const MAX_BULLET_EXTRAP_SEC = 0.12;
+const DOWNED_CRAWL_SPEED_MULTIPLIER = 0.32;
 
 function lerpAngle(a: number, b: number, t: number): number {
   const diff = Math.atan2(Math.sin(b - a), Math.cos(b - a));
@@ -71,6 +76,7 @@ export class GameClient {
   private readonly hud: HudUI;
 
   private activeMatch = false;
+  private matchEnded = false;
   private localPlayerId = '';
   private mode: GameMode = 'coop';
   private difficulty: Difficulty = 'normal';
@@ -142,6 +148,7 @@ export class GameClient {
       hazards: msg.hazards,
     });
 
+    this.matchEnded = false;
     this.activeMatch = true;
     this.attachInputListeners();
 
@@ -153,8 +160,17 @@ export class GameClient {
     });
   }
 
+  public freezeForMatchOver(): void {
+    this.matchEnded = true;
+    this.pressedKeys.clear();
+    this.firing = false;
+    this.dashLatched = false;
+    this.pendingInputs = [];
+  }
+
   public stopMatch(): void {
     this.activeMatch = false;
+    this.matchEnded = false;
     this.hasAuthoritativeSpawn = false;
     this.latestLocalSnapshot = null;
     this.pendingInputs = [];
@@ -175,7 +191,7 @@ export class GameClient {
   }
 
   public onSnapshot(snapshot: SnapshotMessage): void {
-    if (!this.activeMatch) {
+    if (!this.activeMatch || this.matchEnded) {
       return;
     }
 
@@ -199,6 +215,8 @@ export class GameClient {
         playerCount: snapshot.players.length,
         pingMs: this.latencyMs,
         graceRemainingSec: snapshot.graceRemainingSec,
+        wave: snapshot.wave,
+        score: snapshot.score,
       });
       this.reconcileLocalPlayer(authPlayer, snapshot.lastSeq);
     }
@@ -207,7 +225,9 @@ export class GameClient {
       if (ev.kind === 'hit') {
         this.renderer.spawnHitSpark(ev.x, ev.y, getHitSparkColor(ev.style));
       } else if (ev.kind === 'explosion') {
-        this.renderer.spawnHitSpark(ev.x, ev.y, ev.color);
+        this.renderer.spawnExplosion(ev.x, ev.y, ev.radius, ev.color);
+      } else if (ev.kind === 'bossTelegraph') {
+        this.renderer.addTelegraph(ev);
       }
     }
   }
@@ -215,14 +235,17 @@ export class GameClient {
   private reconcileLocalPlayer(authPlayer: SnapshotPlayer, lastSeq: number): void {
     this.pendingInputs = this.pendingInputs.filter((item) => item.seq > lastSeq);
 
+    const isAlive = authPlayer.lifeState === 'alive';
+    const canMove = isAlive || authPlayer.lifeState === 'downed';
     const maxDashCd = authPlayer.dashMaxCooldownSec || PLAYER_DASH_COOLDOWN_SEC;
-    const inferredDashRemaining = authPlayer.dashing
-      ? clamp(
-          PLAYER_DASH_DURATION_SEC - FIXED_DT - (maxDashCd - authPlayer.dashCooldownSec),
-          0,
-          PLAYER_DASH_DURATION_SEC,
-        )
-      : 0;
+    const inferredDashRemaining =
+      isAlive && authPlayer.dashing
+        ? clamp(
+            PLAYER_DASH_DURATION_SEC - FIXED_DT - (maxDashCd - authPlayer.dashCooldownSec),
+            0,
+            PLAYER_DASH_DURATION_SEC,
+          )
+        : 0;
 
     const hasPrevDashDir =
       this.predictedState.dashDirX !== 0 || this.predictedState.dashDirY !== 0;
@@ -236,11 +259,11 @@ export class GameClient {
       dashDirY: hasPrevDashDir ? this.predictedState.dashDirY : Math.sin(authPlayer.aimAngle),
       slowFactor: 1.0,
       slowTimerSec: 0,
-      speedMultiplier: 1.0,
+      speedMultiplier: authPlayer.lifeState === 'downed' ? DOWNED_CRAWL_SPEED_MULTIPLIER : 1.0,
       dashMaxCooldownSec: maxDashCd,
     };
 
-    if (authPlayer.lifeState === 'alive') {
+    if (canMove) {
       for (const pending of this.pendingInputs) {
         stepPlayerMovement(
           reconciled,
@@ -248,7 +271,7 @@ export class GameClient {
             moveX: pending.input.moveX,
             moveY: pending.input.moveY,
             aimAngle: pending.input.aimAngle,
-            dashPressed: pending.input.dashPressed,
+            dashPressed: isAlive ? pending.input.dashPressed : false,
           },
           FIXED_DT,
           this.obstacles,
@@ -266,7 +289,7 @@ export class GameClient {
     const prevVisualX = curBaseX + this.visualOffset.x;
     const prevVisualY = curBaseY + this.visualOffset.y;
 
-    if (!this.hasAuthoritativeSpawn || authPlayer.lifeState !== 'alive') {
+    if (!this.hasAuthoritativeSpawn || authPlayer.lifeState === 'spectating') {
       this.hasAuthoritativeSpawn = true;
       this.predictedState = reconciled;
       this.prevPredictedPos = { x: reconciled.x, y: reconciled.y };
@@ -303,7 +326,9 @@ export class GameClient {
           activeMatch: false,
           localPlayerId: null,
           players: [],
+          zombies: [],
           bullets: [],
+          tempHazards: [],
           mouseWorld: null,
           showReticle: false,
         },
@@ -314,71 +339,98 @@ export class GameClient {
 
     const safeDt = Math.max(0, Math.min(0.1, dt));
 
-    // Smoothly decay reconciliation offset over ~100ms
-    const blendDecay = Math.exp(-safeDt / RECONCILE_BLEND_TAU_SEC);
-    this.visualOffset.x *= blendDecay;
-    this.visualOffset.y *= blendDecay;
-    if (Math.abs(this.visualOffset.x) < 0.05) this.visualOffset.x = 0;
-    if (Math.abs(this.visualOffset.y) < 0.05) this.visualOffset.y = 0;
+    if (!this.matchEnded) {
+      // Smoothly decay reconciliation offset over ~100ms
+      const blendDecay = Math.exp(-safeDt / RECONCILE_BLEND_TAU_SEC);
+      this.visualOffset.x *= blendDecay;
+      this.visualOffset.y *= blendDecay;
+      if (Math.abs(this.visualOffset.x) < 0.05) this.visualOffset.x = 0;
+      if (Math.abs(this.visualOffset.y) < 0.05) this.visualOffset.y = 0;
 
-    // Update mouse world position & aim angle before stepping inputs
-    this.updateAimFromMouse();
+      // Update mouse world position & aim angle before stepping inputs
+      this.updateAimFromMouse();
 
-    // Fixed 30Hz input send + local prediction step
-    if (this.hasAuthoritativeSpawn) {
-      this.inputAccumulator += safeDt;
-      let steps = 0;
-      while (this.inputAccumulator >= FIXED_DT && steps < 4) {
-        this.inputAccumulator -= FIXED_DT;
-        steps++;
-        this.stepAndSendInput();
-      }
-      if (this.inputAccumulator >= FIXED_DT) {
-        this.inputAccumulator = 0;
+      // Fixed 30Hz input send + local prediction step
+      if (this.hasAuthoritativeSpawn) {
+        this.inputAccumulator += safeDt;
+        let steps = 0;
+        while (this.inputAccumulator >= FIXED_DT && steps < 4) {
+          this.inputAccumulator -= FIXED_DT;
+          steps++;
+          this.stepAndSendInput();
+        }
+        if (this.inputAccumulator >= FIXED_DT) {
+          this.inputAccumulator = 0;
+        }
       }
     }
 
     const localRenderPos = this.getLocalRenderPosition();
-    this.updateAimFromMouse(localRenderPos);
+    if (!this.matchEnded) {
+      this.updateAimFromMouse(localRenderPos);
 
-    // Client-side immediate muzzle flash feedback synced to weapon fireRate
-    this.muzzleFlashCooldownSec = Math.max(0, this.muzzleFlashCooldownSec - safeDt);
-    if (
-      this.firing &&
-      this.latestLocalSnapshot &&
-      this.latestLocalSnapshot.lifeState === 'alive' &&
-      this.muzzleFlashCooldownSec <= 0
-    ) {
-      const profile = getWeaponProfile(
-        this.latestLocalSnapshot.weaponId,
-        this.latestLocalSnapshot.weaponLevel,
-        Boolean(this.latestLocalSnapshot.evolvedWeaponId),
-      );
-      const muzzleX = localRenderPos.x + Math.cos(this.aimAngle) * 26;
-      const muzzleY = localRenderPos.y + Math.sin(this.aimAngle) * 26;
-      this.renderer.spawnMuzzleFlash(muzzleX, muzzleY, this.aimAngle, profile.color);
-      this.muzzleFlashCooldownSec = 1 / Math.max(0.1, profile.fireRate);
+      // Client-side immediate muzzle flash feedback synced to weapon fireRate
+      this.muzzleFlashCooldownSec = Math.max(0, this.muzzleFlashCooldownSec - safeDt);
+      if (
+        this.firing &&
+        this.latestLocalSnapshot &&
+        this.latestLocalSnapshot.lifeState === 'alive' &&
+        this.muzzleFlashCooldownSec <= 0
+      ) {
+        const profile = getWeaponProfile(
+          this.latestLocalSnapshot.weaponId,
+          this.latestLocalSnapshot.weaponLevel,
+          Boolean(this.latestLocalSnapshot.evolvedWeaponId),
+        );
+        const muzzleX = localRenderPos.x + Math.cos(this.aimAngle) * 26;
+        const muzzleY = localRenderPos.y + Math.sin(this.aimAngle) * 26;
+        this.renderer.spawnMuzzleFlash(muzzleX, muzzleY, this.aimAngle, profile.color);
+        this.muzzleFlashCooldownSec = 1 / Math.max(0.1, profile.fireRate);
+      }
     }
 
     const renderPlayers = this.buildRenderPlayers(localRenderPos);
+    const renderZombies = this.buildRenderZombies();
     const renderBullets = this.buildRenderBullets();
+    const latestEntry = this.snapshotBuffer[this.snapshotBuffer.length - 1];
+    const tempHazards = latestEntry?.snapshot.tempHazards ?? [];
+
+    let cameraTarget: Vec2 | null = null;
+    if (this.latestLocalSnapshot?.lifeState === 'spectating') {
+      const aliveTarget = renderPlayers.find(
+        (p) => !p.isLocal && p.lifeState === 'alive',
+      );
+      const downedTarget =
+        aliveTarget ?? renderPlayers.find((p) => !p.isLocal && p.lifeState === 'downed');
+      if (downedTarget) {
+        cameraTarget = { x: downedTarget.x, y: downedTarget.y };
+      }
+    }
 
     this.renderer.renderFrame(
       {
         activeMatch: true,
         localPlayerId: this.localPlayerId,
         players: renderPlayers,
+        zombies: renderZombies,
         bullets: renderBullets,
+        tempHazards,
+        cameraTarget,
         mouseWorld: this.lastWorldMouse,
-        showReticle: this.lastWorldMouse !== null,
+        showReticle:
+          !this.matchEnded &&
+          this.lastWorldMouse !== null &&
+          this.latestLocalSnapshot?.lifeState === 'alive',
       },
-      safeDt,
+      this.matchEnded ? 0 : safeDt,
     );
   }
 
   private stepAndSendInput(): void {
     const move = this.readMoveVector();
-    const isAlive = this.latestLocalSnapshot?.lifeState === 'alive';
+    const lifeState = this.latestLocalSnapshot?.lifeState;
+    const isAlive = lifeState === 'alive';
+    const canMove = lifeState === 'alive' || lifeState === 'downed';
     const dashPressed = isAlive ? this.dashLatched : false;
     this.dashLatched = false;
 
@@ -386,8 +438,8 @@ export class GameClient {
     const inputMsg: InputMessage = {
       type: 'input',
       seq,
-      moveX: isAlive ? move.x : 0,
-      moveY: isAlive ? move.y : 0,
+      moveX: canMove ? move.x : 0,
+      moveY: canMove ? move.y : 0,
       aimAngle: this.aimAngle,
       firing: isAlive ? this.firing : false,
       dashPressed,
@@ -395,11 +447,16 @@ export class GameClient {
 
     this.network.send(inputMsg);
 
-    if (isAlive) {
+    if (canMove) {
       this.prevPredictedPos = {
         x: this.predictedState.x,
         y: this.predictedState.y,
       };
+      this.predictedState.speedMultiplier =
+        lifeState === 'downed' ? DOWNED_CRAWL_SPEED_MULTIPLIER : 1.0;
+      if (!isAlive) {
+        this.predictedState.dashTimeRemainingSec = 0;
+      }
       stepPlayerMovement(
         this.predictedState,
         {
@@ -436,6 +493,35 @@ export class GameClient {
     return { x, y };
   }
 
+  private getInterpolationPair(): {
+    older: BufferedSnapshot | null;
+    newer: BufferedSnapshot | null;
+    t: number;
+    fallbackSnap: SnapshotMessage | null;
+  } {
+    const latestEntry = this.snapshotBuffer[this.snapshotBuffer.length - 1];
+    if (!latestEntry) {
+      return { older: null, newer: null, t: 0, fallbackSnap: null };
+    }
+
+    const renderTime = performance.now() - INTERP_DELAY_MS;
+    for (let i = 0; i < this.snapshotBuffer.length - 1; i++) {
+      const a = this.snapshotBuffer[i];
+      const b = this.snapshotBuffer[i + 1];
+      if (a && b && a.receivedAt <= renderTime && renderTime <= b.receivedAt) {
+        const span = Math.max(1, b.receivedAt - a.receivedAt);
+        const t = clamp((renderTime - a.receivedAt) / span, 0, 1);
+        return { older: a, newer: b, t, fallbackSnap: null };
+      }
+    }
+
+    const fallbackSnap =
+      renderTime < (this.snapshotBuffer[0]?.receivedAt ?? 0)
+        ? (this.snapshotBuffer[0]?.snapshot ?? null)
+        : latestEntry.snapshot;
+    return { older: null, newer: null, t: 0, fallbackSnap };
+  }
+
   private buildRenderPlayers(localPos: Vec2): RenderPlayerState[] {
     const result: RenderPlayerState[] = [];
 
@@ -446,41 +532,28 @@ export class GameClient {
         nickname: local.nickname,
         x: localPos.x,
         y: localPos.y,
-        aimAngle: local.lifeState === 'alive' ? this.aimAngle : local.aimAngle,
+        aimAngle:
+          local.lifeState === 'alive' || local.lifeState === 'downed'
+            ? this.aimAngle
+            : local.aimAngle,
         hp: local.hp,
         maxHp: local.maxHp,
         shield: local.shield,
         lifeState: local.lifeState,
         weaponId: local.weaponId,
-        dashing: this.predictedState.dashTimeRemainingSec > 0 || local.dashing,
+        dashing:
+          local.lifeState === 'alive' &&
+          (this.predictedState.dashTimeRemainingSec > 0 || local.dashing),
         isLocal: true,
         isEnemy: false,
+        reviveProgress: local.reviveProgress,
+        bleedoutRemainingSec: local.bleedoutRemainingSec,
       });
     }
 
-    const latestEntry = this.snapshotBuffer[this.snapshotBuffer.length - 1];
-    if (!latestEntry) {
-      return result;
-    }
-
-    const renderTime = performance.now() - INTERP_DELAY_MS;
-    let older: BufferedSnapshot | null = null;
-    let newer: BufferedSnapshot | null = null;
-
-    for (let i = 0; i < this.snapshotBuffer.length - 1; i++) {
-      const a = this.snapshotBuffer[i];
-      const b = this.snapshotBuffer[i + 1];
-      if (a && b && a.receivedAt <= renderTime && renderTime <= b.receivedAt) {
-        older = a;
-        newer = b;
-        break;
-      }
-    }
+    const { older, newer, t, fallbackSnap } = this.getInterpolationPair();
 
     if (older && newer) {
-      const span = Math.max(1, newer.receivedAt - older.receivedAt);
-      const t = clamp((renderTime - older.receivedAt) / span, 0, 1);
-
       const olderById = new Map<string, SnapshotPlayer>();
       for (const p of older.snapshot.players) {
         olderById.set(p.id, p);
@@ -495,7 +568,10 @@ export class GameClient {
         let y = p1.y;
         let aim = p1.aimAngle;
 
-        if (p0 && Math.hypot(p1.x - p0.x, p1.y - p0.y) < 260) {
+        if (
+          p0 &&
+          Math.hypot(p1.x - p0.x, p1.y - p0.y) < REMOTE_PLAYER_TELEPORT_THRESHOLD_PX
+        ) {
           x = p0.x + (p1.x - p0.x) * t;
           y = p0.y + (p1.y - p0.y) * t;
           aim = lerpAngle(p0.aimAngle, p1.aimAngle, t);
@@ -515,15 +591,12 @@ export class GameClient {
           dashing: p1.dashing,
           isLocal: false,
           isEnemy: this.mode === 'br',
+          reviveProgress: p1.reviveProgress,
+          bleedoutRemainingSec: p1.bleedoutRemainingSec,
         });
       }
       return result;
     }
-
-    const fallbackSnap =
-      renderTime < (this.snapshotBuffer[0]?.receivedAt ?? 0)
-        ? this.snapshotBuffer[0]?.snapshot
-        : latestEntry.snapshot;
 
     if (fallbackSnap) {
       for (const p of fallbackSnap.players) {
@@ -544,11 +617,71 @@ export class GameClient {
           dashing: p.dashing,
           isLocal: false,
           isEnemy: this.mode === 'br',
+          reviveProgress: p.reviveProgress,
+          bleedoutRemainingSec: p.bleedoutRemainingSec,
         });
       }
     }
 
     return result;
+  }
+
+  private buildRenderZombies(): RenderZombieState[] {
+    const { older, newer, t, fallbackSnap } = this.getInterpolationPair();
+
+    if (older && newer) {
+      const olderById = new Map<number, SnapshotZombie>();
+      for (const z of older.snapshot.zombies) {
+        olderById.set(z.id, z);
+      }
+
+      const out: RenderZombieState[] = [];
+      for (const z1 of newer.snapshot.zombies) {
+        const z0 = olderById.get(z1.id);
+        let x = z1.x;
+        let y = z1.y;
+        let angle = z1.angle;
+
+        if (z0 && Math.hypot(z1.x - z0.x, z1.y - z0.y) < ZOMBIE_TELEPORT_THRESHOLD_PX) {
+          x = z0.x + (z1.x - z0.x) * t;
+          y = z0.y + (z1.y - z0.y) * t;
+          angle = lerpAngle(z0.angle, z1.angle, t);
+        }
+
+        out.push({
+          id: z1.id,
+          archetype: z1.archetype,
+          isBoss: z1.isBoss,
+          isMiniBoss: z1.isMiniBoss,
+          x,
+          y,
+          angle,
+          hp: z1.hp,
+          maxHp: z1.maxHp,
+          radius: z1.radius,
+          slowed: z1.slowed,
+        });
+      }
+      return out;
+    }
+
+    if (fallbackSnap) {
+      return fallbackSnap.zombies.map((z) => ({
+        id: z.id,
+        archetype: z.archetype,
+        isBoss: z.isBoss,
+        isMiniBoss: z.isMiniBoss,
+        x: z.x,
+        y: z.y,
+        angle: z.angle,
+        hp: z.hp,
+        maxHp: z.maxHp,
+        radius: z.radius,
+        slowed: z.slowed,
+      }));
+    }
+
+    return [];
   }
 
   private buildRenderBullets(): RenderBulletState[] {
@@ -557,11 +690,9 @@ export class GameClient {
       return [];
     }
 
-    const dtSinceSnapshot = clamp(
-      (performance.now() - latestEntry.receivedAt) / 1000,
-      0,
-      MAX_BULLET_EXTRAP_SEC,
-    );
+    const dtSinceSnapshot = this.matchEnded
+      ? 0
+      : clamp((performance.now() - latestEntry.receivedAt) / 1000, 0, MAX_BULLET_EXTRAP_SEC);
 
     const out: RenderBulletState[] = [];
     for (const b of latestEntry.snapshot.bullets) {
@@ -637,7 +768,7 @@ export class GameClient {
   }
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
-    if (!this.activeMatch) {
+    if (!this.activeMatch || this.matchEnded) {
       return;
     }
     const target = event.target as HTMLElement | null;
@@ -657,10 +788,12 @@ export class GameClient {
       (event.code === 'Space' || event.code === 'ShiftLeft' || event.code === 'ShiftRight')
     ) {
       event.preventDefault();
+      if (this.latestLocalSnapshot?.lifeState !== 'alive') {
+        return;
+      }
       this.dashLatched = true;
       if (
         this.hasAuthoritativeSpawn &&
-        this.latestLocalSnapshot?.lifeState === 'alive' &&
         this.predictedState.dashCooldownSec <= 0 &&
         this.predictedState.dashTimeRemainingSec <= 0
       ) {
@@ -676,13 +809,13 @@ export class GameClient {
 
   private readonly handleMouseMove = (event: MouseEvent): void => {
     this.lastClientMouse = { x: event.clientX, y: event.clientY };
-    if (this.activeMatch) {
+    if (this.activeMatch && !this.matchEnded) {
       this.updateAimFromMouse();
     }
   };
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
-    if (!this.activeMatch) {
+    if (!this.activeMatch || this.matchEnded) {
       return;
     }
     this.lastClientMouse = { x: event.clientX, y: event.clientY };

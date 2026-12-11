@@ -1,20 +1,28 @@
 import { Application, Container, Graphics, Text, TextStyle } from 'pixi.js';
 import {
+  BOSS_DEFS,
   COLORS,
+  COOP_REVIVE_RADIUS,
   PLAYER_HITBOX_RADIUS,
   PLAYER_VISUAL_RADIUS,
   SPATIAL_CELL_SIZE,
   STARTER_WEAPONS,
   WORLD_EDGE_PADDING,
   WORLD_SIZE,
+  ZOMBIE_DEFS,
   clamp,
+  isBossArchetype,
+  isZombieArchetype,
+  type BossArchetype,
   type MapHazard,
   type MapObstacle,
   type PlayerLifeState,
   type ProjectileFaction,
   type RectObstacle,
+  type SimEvent,
   type Vec2,
   type WeaponId,
+  type ZombieArchetype,
 } from '@openoutburst/shared';
 
 export interface RenderPlayerState {
@@ -31,6 +39,22 @@ export interface RenderPlayerState {
   dashing: boolean;
   isLocal: boolean;
   isEnemy?: boolean;
+  reviveProgress?: number;
+  bleedoutRemainingSec?: number;
+}
+
+export interface RenderZombieState {
+  id: number;
+  archetype: ZombieArchetype | BossArchetype;
+  isBoss: boolean;
+  isMiniBoss: boolean;
+  x: number;
+  y: number;
+  angle: number;
+  hp: number;
+  maxHp: number;
+  radius: number;
+  slowed: boolean;
 }
 
 export interface RenderBulletState {
@@ -52,13 +76,18 @@ export interface RenderFrameState {
   activeMatch: boolean;
   localPlayerId: string | null;
   players: readonly RenderPlayerState[];
+  zombies: readonly RenderZombieState[];
   bullets: readonly RenderBulletState[];
+  tempHazards?: readonly MapHazard[];
+  cameraTarget?: Vec2 | null;
   mouseWorld: Vec2 | null;
   showReticle: boolean;
 }
 
 interface PooledPlayerRig {
   container: Container;
+  reviveZoneRing: Graphics;
+  reviveProgressArc: Graphics;
   hullGroup: Container;
   dashAura: Graphics;
   bodyGraphic: Graphics;
@@ -73,17 +102,56 @@ interface PooledPlayerRig {
   lastBodyColor: number;
   lastIsLocal: boolean;
   lastNickname: string;
+  lastReviveProgress: number;
+}
+
+interface PooledZombieRig {
+  container: Container;
+  shadowGraphic: Graphics;
+  auraGraphic: Graphics;
+  chillRing: Graphics;
+  hullGroup: Container;
+  bodyGraphic: Graphics;
+  hpGroup: Container;
+  hpBarBg: Graphics;
+  hpBarFill: Graphics;
+  lastArchetype: ZombieArchetype | BossArchetype | null;
+  lastIsBoss: boolean;
+  lastIsMiniBoss: boolean;
+  lastRadius: number;
 }
 
 interface PooledBullet {
   container: Container;
   roundHalo: Graphics;
+  roundRim: Graphics;
   roundBody: Graphics;
   roundCore: Graphics;
   railHalo: Graphics;
   railBody: Graphics;
   railCore: Graphics;
   inUse: boolean;
+}
+
+interface PooledTempHazard {
+  container: Container;
+  glow: Graphics;
+  core: Graphics;
+  bubbles: Graphics;
+}
+
+interface ActiveTelegraph {
+  shape: 'line' | 'circle' | 'beam' | 'blink';
+  x: number;
+  y: number;
+  tx: number;
+  ty: number;
+  radius: number;
+  angle: number;
+  sweepRad: number;
+  length: number;
+  durationSec: number;
+  elapsedSec: number;
 }
 
 interface PooledAfterimage {
@@ -112,11 +180,22 @@ interface PooledSpark {
   lifetimeSec: number;
 }
 
+interface PooledShockwave {
+  graphic: Graphics;
+  active: boolean;
+  ageSec: number;
+  lifetimeSec: number;
+  targetScale: number;
+}
+
 const MAX_AIM_LOOKAHEAD_PX = 55;
 const CAMERA_FOLLOW_SPEED = 12;
 const BULLET_BASE_RADIUS = 10;
 const RAIL_BASE_HALF_LENGTH = 15;
 const RAIL_BASE_HALF_WIDTH = 3.5;
+const TEMP_HAZARD_BASE_RADIUS = 60;
+const SHOCKWAVE_BASE_RADIUS = 42;
+const MAX_ACTIVE_TELEGRAPHS = 64;
 
 const NAMEPLATE_STYLE = new TextStyle({
   fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
@@ -138,8 +217,10 @@ export class ArenaRenderer {
   private readonly worldContainer = new Container();
   private readonly floorLayer = new Container();
   private readonly hazardLayer = new Container();
+  private readonly tempHazardLayer = new Container();
   private readonly decalLayer = new Container();
   private readonly obstacleLayer = new Container();
+  private readonly telegraphLayer = new Container();
   private readonly afterimageLayer = new Container();
   private readonly entityLayer = new Container();
   private readonly bulletLayer = new Container();
@@ -152,15 +233,24 @@ export class ArenaRenderer {
   private camY = WORLD_SIZE * 0.5;
   private cameraSnapped = false;
   private previewTimeSec = 0;
+  private animTimeSec = 0;
 
   private readonly activePlayerRigs = new Map<string, PooledPlayerRig>();
   private readonly freePlayerRigs: PooledPlayerRig[] = [];
   private readonly dashTrailCooldowns = new Map<string, number>();
 
+  private readonly activeZombieRigs = new Map<number, PooledZombieRig>();
+  private readonly freeZombieRigs: PooledZombieRig[] = [];
+
   private readonly bulletPool: PooledBullet[] = [];
+  private readonly tempHazardPool: PooledTempHazard[] = [];
+  private readonly telegraphPool: Graphics[] = [];
+  private readonly activeTelegraphs: ActiveTelegraph[] = [];
+
   private readonly afterimagePool: PooledAfterimage[] = [];
   private readonly muzzleFlashPool: PooledMuzzleFlash[] = [];
   private readonly sparkPool: PooledSpark[] = [];
+  private readonly shockwavePool: PooledShockwave[] = [];
 
   private readonly reticle = new Graphics();
   private tickCallback: ((dt: number) => void) | null = null;
@@ -187,8 +277,10 @@ export class ArenaRenderer {
     this.worldContainer.addChild(
       this.floorLayer,
       this.hazardLayer,
+      this.tempHazardLayer,
       this.decalLayer,
       this.obstacleLayer,
+      this.telegraphLayer,
       this.afterimageLayer,
       this.entityLayer,
       this.bulletLayer,
@@ -245,9 +337,24 @@ export class ArenaRenderer {
     }
     this.dashTrailCooldowns.clear();
 
+    for (const [id, rig] of this.activeZombieRigs) {
+      rig.container.visible = false;
+      this.freeZombieRigs.push(rig);
+      this.activeZombieRigs.delete(id);
+    }
+
     for (const bullet of this.bulletPool) {
       bullet.inUse = false;
       bullet.container.visible = false;
+    }
+
+    for (const hazard of this.tempHazardPool) {
+      hazard.container.visible = false;
+    }
+
+    this.activeTelegraphs.length = 0;
+    for (const tg of this.telegraphPool) {
+      tg.visible = false;
     }
 
     for (const afterimage of this.afterimagePool) {
@@ -265,11 +372,39 @@ export class ArenaRenderer {
       spark.graphic.visible = false;
     }
 
+    for (const wave of this.shockwavePool) {
+      wave.active = false;
+      wave.graphic.visible = false;
+    }
+
     this.reticle.visible = false;
+  }
+
+  public addTelegraph(ev: Extract<SimEvent, { kind: 'bossTelegraph' }>): void {
+    if (this.activeTelegraphs.length >= MAX_ACTIVE_TELEGRAPHS) {
+      this.activeTelegraphs.shift();
+    }
+
+    const angle = ev.angle ?? 0;
+    const length = ev.length ?? 280;
+    this.activeTelegraphs.push({
+      shape: ev.shape,
+      x: ev.x,
+      y: ev.y,
+      tx: ev.tx ?? ev.x + Math.cos(angle) * length,
+      ty: ev.ty ?? ev.y + Math.sin(angle) * length,
+      radius: ev.radius ?? 44,
+      angle,
+      sweepRad: ev.sweepRad ?? 0,
+      length,
+      durationSec: Math.max(0.05, ev.durationSec),
+      elapsedSec: 0,
+    });
   }
 
   public renderFrame(state: RenderFrameState, dt: number): void {
     const safeDt = Math.max(0, Math.min(0.1, dt));
+    this.animTimeSec += safeDt;
 
     if (!state.activeMatch) {
       this.updatePreviewCamera(safeDt);
@@ -286,12 +421,22 @@ export class ArenaRenderer {
       }
     }
 
-    if (localPlayer) {
-      this.updateFollowCamera(localPlayer, state.mouseWorld, safeDt);
+    const focusTarget: Vec2 | null =
+      state.cameraTarget ?? (localPlayer ? { x: localPlayer.x, y: localPlayer.y } : null);
+    const lookMouse =
+      !state.cameraTarget && localPlayer && localPlayer.lifeState === 'alive'
+        ? state.mouseWorld
+        : null;
+
+    if (focusTarget) {
+      this.updateFollowCamera(focusTarget, lookMouse, safeDt);
     } else {
       this.applyCameraTransform();
     }
 
+    this.syncTempHazards(state.tempHazards ?? []);
+    this.stepAndDrawTelegraphs(safeDt);
+    this.syncZombies(state.zombies);
     this.syncPlayers(state.players, safeDt);
     this.syncBullets(state.bullets);
     this.stepFx(safeDt);
@@ -345,6 +490,45 @@ export class ArenaRenderer {
     }
   }
 
+  public spawnExplosion(x: number, y: number, radius: number, color: number): void {
+    const safeRadius = Math.max(24, radius);
+    const wave = this.acquireShockwave();
+    if (wave) {
+      wave.active = true;
+      wave.ageSec = 0;
+      wave.lifetimeSec = 0.28;
+      wave.targetScale = safeRadius / SHOCKWAVE_BASE_RADIUS;
+      wave.graphic.visible = true;
+      wave.graphic.position.set(x, y);
+      wave.graphic.tint = color;
+      wave.graphic.alpha = 0.95;
+      wave.graphic.scale.set(wave.targetScale * 0.22);
+    }
+
+    const sparkCount = clamp(Math.round(safeRadius / 5), 14, 24);
+    for (let i = 0; i < sparkCount; i++) {
+      const spark = this.acquireSpark();
+      if (!spark) {
+        break;
+      }
+      const angle = (Math.PI * 2 * i) / sparkCount + (Math.random() - 0.5) * 0.35;
+      const speed = 170 + Math.random() * (safeRadius * 2.4);
+      spark.active = true;
+      spark.x = x;
+      spark.y = y;
+      spark.vx = Math.cos(angle) * speed;
+      spark.vy = Math.sin(angle) * speed;
+      spark.ageSec = 0;
+      spark.lifetimeSec = 0.22 + Math.random() * 0.16;
+      spark.graphic.visible = true;
+      spark.graphic.position.set(x, y);
+      spark.graphic.rotation = angle;
+      spark.graphic.tint = i % 3 === 0 ? 0xffffff : color;
+      spark.graphic.alpha = 1;
+      spark.graphic.scale.set(1.1 + Math.random() * 0.8);
+    }
+  }
+
   public screenToWorld(clientX: number, clientY: number): Vec2 {
     if (!this.app) {
       return { x: this.camX, y: this.camY };
@@ -388,6 +572,7 @@ export class ArenaRenderer {
           activeMatch: false,
           localPlayerId: null,
           players: [],
+          zombies: [],
           bullets: [],
           mouseWorld: null,
           showReticle: false,
@@ -413,7 +598,7 @@ export class ArenaRenderer {
   }
 
   private updateFollowCamera(
-    player: RenderPlayerState,
+    focusPos: Vec2,
     mouseWorld: Vec2 | null,
     dt: number,
   ): void {
@@ -426,8 +611,8 @@ export class ArenaRenderer {
     let offsetX = 0;
     let offsetY = 0;
     if (mouseWorld) {
-      const dx = mouseWorld.x - player.x;
-      const dy = mouseWorld.y - player.y;
+      const dx = mouseWorld.x - focusPos.x;
+      const dy = mouseWorld.y - focusPos.y;
       const dist = Math.hypot(dx, dy);
       if (dist > 1) {
         const lookDist = Math.min(MAX_AIM_LOOKAHEAD_PX, dist * 0.14);
@@ -440,8 +625,8 @@ export class ArenaRenderer {
     const halfViewH = (this.app.screen.height * 0.5) / this.zoom;
     const margin = 120;
 
-    let targetX = player.x + offsetX;
-    let targetY = player.y + offsetY;
+    let targetX = focusPos.x + offsetX;
+    let targetY = focusPos.y + offsetY;
 
     if (this.worldSize + margin * 2 > halfViewW * 2) {
       targetX = clamp(targetX, halfViewW - margin, this.worldSize - halfViewW + margin);
@@ -481,6 +666,267 @@ export class ArenaRenderer {
     );
   }
 
+  private syncTempHazards(tempHazards: readonly MapHazard[]): void {
+    let idx = 0;
+    for (const h of tempHazards) {
+      let pooled = this.tempHazardPool[idx];
+      if (!pooled) {
+        pooled = this.createPooledTempHazard();
+        this.tempHazardPool.push(pooled);
+      }
+      idx++;
+
+      const pulse = 1 + 0.045 * Math.sin(this.animTimeSec * 5.5 + h.id * 1.1);
+      const baseScale = Math.max(0.2, h.r / TEMP_HAZARD_BASE_RADIUS);
+      pooled.container.visible = true;
+      pooled.container.position.set(h.x, h.y);
+      pooled.container.scale.set(baseScale * pulse);
+      pooled.glow.alpha = 0.68 + 0.32 * Math.sin(this.animTimeSec * 6.2 + h.id);
+    }
+
+    for (let i = idx; i < this.tempHazardPool.length; i++) {
+      const pooled = this.tempHazardPool[i];
+      if (pooled && pooled.container.visible) {
+        pooled.container.visible = false;
+      }
+    }
+  }
+
+  private stepAndDrawTelegraphs(dt: number): void {
+    for (let i = this.activeTelegraphs.length - 1; i >= 0; i--) {
+      const t = this.activeTelegraphs[i];
+      if (!t) {
+        continue;
+      }
+      t.elapsedSec += dt;
+      if (t.elapsedSec >= t.durationSec) {
+        this.activeTelegraphs.splice(i, 1);
+      }
+    }
+
+    let poolIdx = 0;
+    for (const tg of this.activeTelegraphs) {
+      let gfx = this.telegraphPool[poolIdx];
+      if (!gfx) {
+        gfx = new Graphics();
+        this.telegraphLayer.addChild(gfx);
+        this.telegraphPool.push(gfx);
+      }
+      poolIdx++;
+
+      const progress = clamp(tg.elapsedSec / tg.durationSec, 0, 1);
+      gfx.visible = true;
+      gfx.clear();
+
+      if (tg.shape === 'line') {
+        const dx = tg.tx - tg.x;
+        const dy = tg.ty - tg.y;
+        const dist = Math.max(12, Math.hypot(dx, dy));
+        const angle = Math.atan2(dy, dx);
+        const halfW = clamp(tg.radius, 16, 68);
+
+        gfx.position.set(tg.x, tg.y);
+        gfx.rotation = angle;
+
+        // Glowing red corridor + advancing charge fill
+        gfx
+          .rect(0, -halfW, dist, halfW * 2)
+          .fill({ color: COLORS.telegraphRed, alpha: 0.14 });
+        gfx
+          .rect(0, -halfW, dist * progress, halfW * 2)
+          .fill({ color: COLORS.telegraphRed, alpha: 0.28 });
+
+        // Dashed corridor rails + center dash guide
+        for (let seg = 0; seg < dist; seg += 24) {
+          const endSeg = Math.min(dist, seg + 14);
+          gfx.moveTo(seg, -halfW).lineTo(endSeg, -halfW);
+          gfx.moveTo(seg, halfW).lineTo(endSeg, halfW);
+          gfx.moveTo(seg, 0).lineTo(endSeg, 0);
+        }
+        gfx.stroke({ color: COLORS.telegraphRed, width: 2, alpha: 0.88 });
+
+        // Leading charge front + end cap
+        gfx
+          .moveTo(dist * progress, -halfW)
+          .lineTo(dist * progress, halfW)
+          .stroke({ color: 0xfca5a5, width: 2.5, alpha: 0.95 })
+          .moveTo(dist, -halfW)
+          .lineTo(dist, halfW)
+          .stroke({ color: COLORS.telegraphRed, width: 2.2, alpha: 0.92 });
+      } else if (tg.shape === 'circle') {
+        const r = Math.max(10, tg.radius);
+        gfx.position.set(tg.x, tg.y);
+        gfx.rotation = 0;
+
+        gfx
+          .circle(0, 0, r)
+          .fill({ color: COLORS.telegraphRed, alpha: 0.11 })
+          .stroke({ color: COLORS.telegraphRed, width: 2.5, alpha: 0.92 });
+
+        const innerR = Math.max(2, r * progress);
+        gfx
+          .circle(0, 0, innerR)
+          .fill({ color: COLORS.telegraphRed, alpha: 0.22 + 0.28 * progress })
+          .stroke({ color: 0xfca5a5, width: 1.5, alpha: 0.88 });
+
+        const tickIn = Math.max(4, r - 8);
+        gfx
+          .moveTo(-r, 0)
+          .lineTo(-tickIn, 0)
+          .moveTo(tickIn, 0)
+          .lineTo(r, 0)
+          .moveTo(0, -r)
+          .lineTo(0, -tickIn)
+          .moveTo(0, tickIn)
+          .lineTo(0, r)
+          .stroke({ color: 0xfca5a5, width: 1.75, alpha: 0.8 });
+      } else if (tg.shape === 'blink') {
+        const r = Math.max(10, tg.radius);
+        const pulse = 0.5 + 0.5 * Math.sin(this.animTimeSec * 14);
+        gfx.position.set(tg.x, tg.y);
+        gfx.rotation = this.animTimeSec * 2.0;
+
+        gfx
+          .circle(0, 0, r)
+          .fill({ color: COLORS.zombieNecroViolet, alpha: 0.12 + 0.12 * pulse })
+          .stroke({
+            color: COLORS.zombieNecroViolet,
+            width: 2.5,
+            alpha: 0.65 + 0.35 * pulse,
+          });
+
+        const innerR = Math.max(4, r * (1 - progress * 0.65));
+        gfx
+          .circle(0, 0, innerR)
+          .stroke({ color: 0xf0abfc, width: 2, alpha: 0.92 });
+
+        const tickOut = r + 5;
+        const tickIn = Math.max(3, r - 5);
+        gfx
+          .moveTo(-tickOut, 0)
+          .lineTo(-tickIn, 0)
+          .moveTo(tickIn, 0)
+          .lineTo(tickOut, 0)
+          .moveTo(0, -tickOut)
+          .lineTo(0, -tickIn)
+          .moveTo(0, tickIn)
+          .lineTo(0, tickOut)
+          .stroke({ color: 0xf5d0fe, width: 2, alpha: 0.9 });
+      } else {
+        // 'beam': sweeping plasma cone or static laser corridor (M2.2 ready)
+        const len = Math.max(48, tg.length);
+        gfx.position.set(tg.x, tg.y);
+
+        if (Math.abs(tg.sweepRad) > 0.02) {
+          gfx.rotation = 0;
+          const endAngle = tg.angle + tg.sweepRad;
+          const start = Math.min(tg.angle, endAngle);
+          const end = Math.max(tg.angle, endAngle);
+          const sweepCur = tg.angle + tg.sweepRad * progress;
+
+          gfx
+            .moveTo(0, 0)
+            .lineTo(Math.cos(start) * len, Math.sin(start) * len)
+            .arc(0, 0, len, start, end)
+            .lineTo(0, 0)
+            .fill({ color: COLORS.telegraphRed, alpha: 0.14 })
+            .stroke({ color: COLORS.telegraphRed, width: 2, alpha: 0.85 });
+
+          gfx
+            .moveTo(0, 0)
+            .lineTo(Math.cos(sweepCur) * len, Math.sin(sweepCur) * len)
+            .stroke({
+              color: 0xfca5a5,
+              width: clamp(tg.radius * 0.35, 3, 12),
+              alpha: 0.95,
+            });
+        } else {
+          const halfW = clamp(tg.radius, 8, 48);
+          gfx.rotation = tg.angle;
+          gfx
+            .rect(0, -halfW, len, halfW * 2)
+            .fill({ color: COLORS.telegraphRed, alpha: 0.14 })
+            .stroke({ color: COLORS.telegraphRed, width: 2, alpha: 0.88 })
+            .rect(0, -halfW * progress, len, halfW * 2 * progress)
+            .fill({ color: 0xfca5a5, alpha: 0.32 });
+        }
+      }
+    }
+
+    for (let i = poolIdx; i < this.telegraphPool.length; i++) {
+      const gfx = this.telegraphPool[i];
+      if (gfx && gfx.visible) {
+        gfx.visible = false;
+      }
+    }
+  }
+
+  private syncZombies(zombies: readonly RenderZombieState[]): void {
+    const seenIds = new Set<number>();
+
+    for (const z of zombies) {
+      seenIds.add(z.id);
+      let rig = this.activeZombieRigs.get(z.id);
+      if (!rig) {
+        rig = this.acquireZombieRig();
+        this.activeZombieRigs.set(z.id, rig);
+      }
+
+      rig.container.visible = true;
+      rig.container.position.set(z.x, z.y);
+      rig.hullGroup.rotation = z.angle;
+
+      if (
+        rig.lastArchetype !== z.archetype ||
+        rig.lastIsBoss !== z.isBoss ||
+        rig.lastIsMiniBoss !== z.isMiniBoss ||
+        Math.abs(rig.lastRadius - z.radius) > 0.25
+      ) {
+        this.redrawZombieRigGeometry(rig, z);
+        rig.lastArchetype = z.archetype;
+        rig.lastIsBoss = z.isBoss;
+        rig.lastIsMiniBoss = z.isMiniBoss;
+        rig.lastRadius = z.radius;
+      }
+
+      if (!z.isBoss && z.archetype === 'bloater') {
+        const pulse = 1 + 0.08 * Math.sin(this.animTimeSec * 7 + z.id * 0.7);
+        rig.hullGroup.scale.set(pulse);
+        rig.hullGroup.position.y = 0;
+      } else if (!z.isBoss && z.archetype === 'necro_lich') {
+        rig.hullGroup.scale.set(1);
+        rig.hullGroup.position.y = Math.sin(this.animTimeSec * 4.5 + z.id) * 3.5;
+      } else {
+        rig.hullGroup.scale.set(1);
+        rig.hullGroup.position.y = 0;
+      }
+
+      if (z.isBoss) {
+        rig.auraGraphic.alpha = 0.75 + 0.25 * Math.sin(this.animTimeSec * 5 + z.id);
+      } else if (z.isMiniBoss) {
+        rig.auraGraphic.alpha = 0.8 + 0.2 * Math.sin(this.animTimeSec * 4 + z.id);
+      }
+
+      rig.chillRing.visible = z.slowed;
+      rig.bodyGraphic.tint = z.slowed ? 0x7dd3fc : 0xffffff;
+
+      const showHp = z.maxHp > 0 && z.hp < z.maxHp;
+      rig.hpGroup.visible = showHp;
+      if (showHp) {
+        const ratio = clamp(z.hp / z.maxHp, 0, 1);
+        rig.hpBarFill.scale.x = ratio;
+      }
+    }
+
+    for (const [id, rig] of this.activeZombieRigs) {
+      if (!seenIds.has(id)) {
+        rig.container.visible = false;
+        this.freeZombieRigs.push(rig);
+        this.activeZombieRigs.delete(id);
+      }
+    }
+  }
+
   private syncPlayers(players: readonly RenderPlayerState[], dt: number): void {
     const seenIds = new Set<string>();
 
@@ -490,6 +936,12 @@ export class ArenaRenderer {
       if (!rig) {
         rig = this.acquirePlayerRig();
         this.activePlayerRigs.set(player.id, rig);
+      }
+
+      if (player.lifeState === 'spectating') {
+        rig.container.visible = false;
+        this.dashTrailCooldowns.delete(player.id);
+        continue;
       }
 
       rig.container.visible = true;
@@ -515,25 +967,52 @@ export class ArenaRenderer {
         rig.lastNickname = player.nickname;
       }
 
-      rig.dashAura.visible = player.dashing;
+      const isDowned = player.lifeState === 'downed';
+      rig.dashAura.visible = !isDowned && player.dashing;
       rig.hitboxDot.visible = player.isLocal && player.lifeState === 'alive';
 
-      if (player.lifeState === 'spectating') {
-        rig.container.alpha = 0.22;
-      } else if (player.lifeState === 'downed') {
-        rig.container.alpha = 0.52;
+      if (isDowned) {
+        rig.container.alpha = 0.72;
+        rig.reviveZoneRing.visible = true;
+        rig.reviveZoneRing.alpha = 0.55 + 0.35 * Math.sin(this.animTimeSec * 6.5);
+
+        const reviveProgress = clamp(player.reviveProgress ?? 0, 0, 1);
+        if (reviveProgress > 0) {
+          rig.reviveProgressArc.visible = true;
+          if (Math.abs(reviveProgress - rig.lastReviveProgress) > 0.005) {
+            const arcR = PLAYER_VISUAL_RADIUS + 10;
+            const startAng = -Math.PI * 0.5;
+            const endAng = startAng + Math.PI * 2 * reviveProgress;
+            rig.reviveProgressArc.clear();
+            rig.reviveProgressArc
+              .moveTo(Math.cos(startAng) * arcR, Math.sin(startAng) * arcR)
+              .arc(0, 0, arcR, startAng, endAng)
+              .stroke({ color: COLORS.playerCyan, width: 4.5, alpha: 0.98 });
+            rig.lastReviveProgress = reviveProgress;
+          }
+        } else {
+          rig.reviveProgressArc.visible = false;
+          rig.lastReviveProgress = -1;
+        }
       } else {
         rig.container.alpha = player.dashing ? 0.92 : 1.0;
+        rig.reviveZoneRing.visible = false;
+        rig.reviveProgressArc.visible = false;
+        rig.lastReviveProgress = -1;
       }
 
-      const showHud = !player.isLocal && player.lifeState !== 'spectating';
+      const showHud = !player.isLocal;
       rig.hudGroup.visible = showHud;
       if (showHud) {
         const hpRatio = player.maxHp > 0 ? clamp(player.hp / player.maxHp, 0, 1) : 0;
         const shieldRatio = player.maxHp > 0 ? clamp(player.shield / player.maxHp, 0, 1) : 0;
         rig.hpBarFill.scale.x = hpRatio;
-        rig.hpBarFill.tint = player.isEnemy ? COLORS.enemyPvpCrimson : 0x22c55e;
-        rig.shieldBarFill.visible = shieldRatio > 0;
+        rig.hpBarFill.tint = isDowned
+          ? COLORS.telegraphRed
+          : player.isEnemy
+            ? COLORS.enemyPvpCrimson
+            : 0x22c55e;
+        rig.shieldBarFill.visible = !isDowned && shieldRatio > 0;
         rig.shieldBarFill.scale.x = shieldRatio;
       }
 
@@ -579,7 +1058,18 @@ export class ArenaRenderer {
       pooled.container.position.set(bullet.x, bullet.y);
       pooled.container.rotation = Math.atan2(bullet.vy, bullet.vx);
 
-      const color = bullet.isEnemyPvp ? COLORS.enemyPvpCrimson : bullet.color;
+      const isEnemyBullet =
+        bullet.faction === 'zombie' || bullet.faction === 'boss' || bullet.isEnemyPvp;
+
+      let color = bullet.color;
+      if (bullet.isEnemyPvp) {
+        color = COLORS.enemyPvpCrimson;
+      } else if (bullet.faction === 'zombie' && color === 0) {
+        color = COLORS.zombieAcidLime;
+      } else if (bullet.faction === 'boss' && color === 0) {
+        color = COLORS.zombieNecroViolet;
+      }
+
       const speed = Math.hypot(bullet.vx, bullet.vy);
       const isRail =
         bullet.isRail === true ||
@@ -591,6 +1081,7 @@ export class ArenaRenderer {
 
       if (isRail) {
         pooled.roundHalo.visible = false;
+        pooled.roundRim.visible = false;
         pooled.roundBody.visible = false;
         pooled.roundCore.visible = false;
         pooled.railHalo.visible = true;
@@ -611,12 +1102,24 @@ export class ArenaRenderer {
         pooled.roundBody.visible = true;
         pooled.roundCore.visible = true;
 
-        const scale = Math.max(0.35, bullet.radius / BULLET_BASE_RADIUS);
-        pooled.roundHalo.scale.set(scale);
+        const scale = Math.max(0.38, bullet.radius / BULLET_BASE_RADIUS);
         pooled.roundBody.scale.set(scale);
-        pooled.roundCore.scale.set(scale);
-        pooled.roundHalo.tint = color;
         pooled.roundBody.tint = color;
+        pooled.roundHalo.tint = color;
+
+        if (isEnemyBullet) {
+          pooled.roundHalo.scale.set(scale * 1.25);
+          pooled.roundHalo.alpha = 0.56;
+          pooled.roundRim.visible = true;
+          pooled.roundRim.scale.set(scale);
+          pooled.roundRim.tint = color;
+          pooled.roundCore.scale.set(scale * 1.15);
+        } else {
+          pooled.roundHalo.scale.set(scale);
+          pooled.roundHalo.alpha = 0.28;
+          pooled.roundRim.visible = false;
+          pooled.roundCore.scale.set(scale);
+        }
       }
     }
 
@@ -678,6 +1181,22 @@ export class ArenaRenderer {
       spark.graphic.position.set(spark.x, spark.y);
       spark.graphic.alpha = t;
     }
+
+    for (const wave of this.shockwavePool) {
+      if (!wave.active) {
+        continue;
+      }
+      wave.ageSec += dt;
+      if (wave.ageSec >= wave.lifetimeSec) {
+        wave.active = false;
+        wave.graphic.visible = false;
+        continue;
+      }
+      const p = wave.ageSec / wave.lifetimeSec;
+      const eased = 1 - (1 - p) * (1 - p);
+      wave.graphic.scale.set(wave.targetScale * (0.22 + 0.78 * eased));
+      wave.graphic.alpha = (1 - p) * 0.92;
+    }
   }
 
   private spawnAfterimage(x: number, y: number, color: number): void {
@@ -697,8 +1216,25 @@ export class ArenaRenderer {
   }
 
   private prewarmPools(): void {
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < 96; i++) {
       this.bulletPool.push(this.createPooledBullet());
+    }
+
+    for (let i = 0; i < 16; i++) {
+      this.tempHazardPool.push(this.createPooledTempHazard());
+    }
+
+    for (let i = 0; i < 16; i++) {
+      const tg = new Graphics();
+      tg.visible = false;
+      this.telegraphLayer.addChild(tg);
+      this.telegraphPool.push(tg);
+    }
+
+    for (let i = 0; i < 48; i++) {
+      const rig = this.createZombieRig();
+      rig.container.visible = false;
+      this.freeZombieRigs.push(rig);
     }
 
     for (let i = 0; i < 64; i++) {
@@ -731,7 +1267,7 @@ export class ArenaRenderer {
       });
     }
 
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 160; i++) {
       const g = new Graphics();
       g.roundRect(-5, -1.5, 10, 3, 1.5).fill({ color: 0xffffff, alpha: 1 });
       g.blendMode = 'add';
@@ -748,6 +1284,53 @@ export class ArenaRenderer {
         lifetimeSec: 0.2,
       });
     }
+
+    for (let i = 0; i < 24; i++) {
+      const g = new Graphics();
+      g.circle(0, 0, SHOCKWAVE_BASE_RADIUS)
+        .fill({ color: 0xffffff, alpha: 0.22 })
+        .stroke({ color: 0xffffff, width: 4, alpha: 0.95 });
+      g.blendMode = 'add';
+      g.visible = false;
+      this.fxLayer.addChild(g);
+      this.shockwavePool.push({
+        graphic: g,
+        active: false,
+        ageSec: 0,
+        lifetimeSec: 0.28,
+        targetScale: 1,
+      });
+    }
+  }
+
+  private createPooledTempHazard(): PooledTempHazard {
+    const container = new Container();
+    container.visible = false;
+
+    const glow = new Graphics();
+    glow.circle(0, 0, TEMP_HAZARD_BASE_RADIUS * 1.2).fill({
+      color: COLORS.hazardToxic,
+      alpha: 0.2,
+    });
+    glow.blendMode = 'add';
+
+    const core = new Graphics();
+    core
+      .circle(0, 0, TEMP_HAZARD_BASE_RADIUS)
+      .fill({ color: COLORS.hazardToxic, alpha: 0.34 })
+      .stroke({ color: COLORS.zombieAcidLime, width: 2.5, alpha: 0.85 });
+
+    const bubbles = new Graphics();
+    bubbles
+      .circle(-TEMP_HAZARD_BASE_RADIUS * 0.3, -TEMP_HAZARD_BASE_RADIUS * 0.22, 8)
+      .circle(TEMP_HAZARD_BASE_RADIUS * 0.26, TEMP_HAZARD_BASE_RADIUS * 0.16, 6)
+      .circle(TEMP_HAZARD_BASE_RADIUS * 0.08, -TEMP_HAZARD_BASE_RADIUS * 0.36, 4.5)
+      .fill({ color: 0x86efac, alpha: 0.55 });
+
+    container.addChild(glow, core, bubbles);
+    this.tempHazardLayer.addChild(container);
+
+    return { container, glow, core, bubbles };
   }
 
   private createPooledBullet(): PooledBullet {
@@ -755,14 +1338,22 @@ export class ArenaRenderer {
     container.visible = false;
 
     const roundHalo = new Graphics();
-    roundHalo.circle(0, 0, BULLET_BASE_RADIUS * 2.1).fill({ color: 0xffffff, alpha: 0.28 });
+    roundHalo.circle(0, 0, BULLET_BASE_RADIUS * 2.15).fill({ color: 0xffffff, alpha: 0.5 });
     roundHalo.blendMode = 'add';
 
+    const roundRim = new Graphics();
+    roundRim.circle(0, 0, BULLET_BASE_RADIUS * 1.24).stroke({
+      color: 0xffffff,
+      width: 2.2,
+      alpha: 0.95,
+    });
+    roundRim.visible = false;
+
     const roundBody = new Graphics();
-    roundBody.circle(0, 0, BULLET_BASE_RADIUS * 1.12).fill({ color: 0xffffff, alpha: 0.95 });
+    roundBody.circle(0, 0, BULLET_BASE_RADIUS * 1.12).fill({ color: 0xffffff, alpha: 0.96 });
 
     const roundCore = new Graphics();
-    roundCore.circle(0, 0, BULLET_BASE_RADIUS * 0.56).fill({ color: 0xffffff, alpha: 1 });
+    roundCore.circle(0, 0, BULLET_BASE_RADIUS * 0.58).fill({ color: 0xffffff, alpha: 1 });
 
     const railHalo = new Graphics();
     railHalo
@@ -798,12 +1389,13 @@ export class ArenaRenderer {
       )
       .fill({ color: 0xffffff, alpha: 1 });
 
-    container.addChild(roundHalo, roundBody, roundCore, railHalo, railBody, railCore);
+    container.addChild(roundHalo, roundRim, roundBody, roundCore, railHalo, railBody, railCore);
     this.bulletLayer.addChild(container);
 
     return {
       container,
       roundHalo,
+      roundRim,
       roundBody,
       roundCore,
       railHalo,
@@ -813,6 +1405,314 @@ export class ArenaRenderer {
     };
   }
 
+  private acquireZombieRig(): PooledZombieRig {
+    const reused = this.freeZombieRigs.pop();
+    if (reused) {
+      return reused;
+    }
+    return this.createZombieRig();
+  }
+
+  private createZombieRig(): PooledZombieRig {
+    const container = new Container();
+    const shadowGraphic = new Graphics();
+    const auraGraphic = new Graphics();
+    const chillRing = new Graphics();
+    const hullGroup = new Container();
+    const bodyGraphic = new Graphics();
+
+    hullGroup.addChild(bodyGraphic);
+
+    const hpGroup = new Container();
+    hpGroup.visible = false;
+    const hpBarBg = new Graphics();
+    const hpBarFill = new Graphics();
+    hpGroup.addChild(hpBarBg, hpBarFill);
+
+    container.addChild(shadowGraphic, auraGraphic, chillRing, hullGroup, hpGroup);
+    this.entityLayer.addChild(container);
+
+    return {
+      container,
+      shadowGraphic,
+      auraGraphic,
+      chillRing,
+      hullGroup,
+      bodyGraphic,
+      hpGroup,
+      hpBarBg,
+      hpBarFill,
+      lastArchetype: null,
+      lastIsBoss: false,
+      lastIsMiniBoss: false,
+      lastRadius: -1,
+    };
+  }
+
+  private redrawZombieRigGeometry(rig: PooledZombieRig, z: RenderZombieState): void {
+    const r = Math.max(8, z.radius);
+    let fillColor: number = ZOMBIE_DEFS.shambler.color;
+    let accentColor: number = ZOMBIE_DEFS.shambler.accentColor;
+
+    if (z.isBoss && isBossArchetype(z.archetype)) {
+      const def = BOSS_DEFS[z.archetype];
+      fillColor = def.color;
+      accentColor = def.accentColor;
+    } else if (isZombieArchetype(z.archetype)) {
+      const def = ZOMBIE_DEFS[z.archetype];
+      fillColor = def.color;
+      accentColor = def.accentColor;
+    }
+
+    rig.shadowGraphic.clear();
+    rig.shadowGraphic.circle(2, 4, r).fill({ color: 0x04060a, alpha: 0.48 });
+
+    rig.chillRing.clear();
+    rig.chillRing
+      .circle(0, 0, r + 4)
+      .fill({ color: COLORS.playerCyan, alpha: 0.1 })
+      .stroke({ color: COLORS.playerCyan, width: 2, alpha: 0.9 });
+
+    rig.auraGraphic.clear();
+    if (z.isBoss) {
+      rig.auraGraphic.visible = true;
+      rig.auraGraphic
+        .circle(0, 0, r + 7)
+        .fill({ color: accentColor, alpha: 0.08 })
+        .stroke({ color: accentColor, width: 2.6, alpha: 0.9 })
+        .circle(0, 0, r + 14)
+        .stroke({ color: accentColor, width: 1.8, alpha: 0.5 });
+    } else if (z.isMiniBoss) {
+      rig.auraGraphic.visible = true;
+      const crownR = r + 6;
+      rig.auraGraphic
+        .circle(0, 0, crownR)
+        .stroke({ color: COLORS.playerAmber, width: 2.2, alpha: 0.92 });
+      for (let i = 0; i < 6; i++) {
+        const a = (Math.PI * 2 * i) / 6;
+        rig.auraGraphic.circle(Math.cos(a) * crownR, Math.sin(a) * crownR, 2.5);
+      }
+      rig.auraGraphic.fill({ color: COLORS.playerAmber, alpha: 0.95 });
+    } else {
+      rig.auraGraphic.visible = false;
+    }
+
+    const g = rig.bodyGraphic;
+    g.clear();
+
+    if (z.isBoss && isBossArchetype(z.archetype)) {
+      this.drawBossSilhouette(g, z.archetype, r, fillColor, accentColor);
+    } else {
+      this.drawZombieSilhouette(g, z.archetype, r, fillColor, accentColor);
+    }
+
+    // Mini HP bar above zombie
+    const barW = clamp(Math.round(r * 2.2), 28, 84);
+    const barH = z.isBoss ? 7 : 5;
+    rig.hpGroup.position.set(0, -r - (z.isBoss ? 18 : 11));
+
+    rig.hpBarBg.clear();
+    rig.hpBarBg
+      .roundRect(-barW * 0.5, 0, barW, barH, 2)
+      .fill({ color: 0x090d14, alpha: 0.9 })
+      .stroke({ color: 0x334155, width: 1, alpha: 0.9 });
+
+    rig.hpBarFill.clear();
+    rig.hpBarFill.rect(0, 0, barW - 2, barH - 2).fill({
+      color: z.isBoss ? accentColor : z.isMiniBoss ? COLORS.playerAmber : 0xef4444,
+    });
+    rig.hpBarFill.position.set(-barW * 0.5 + 1, 1);
+  }
+
+  private drawZombieSilhouette(
+    g: Graphics,
+    archetype: ZombieArchetype | BossArchetype,
+    r: number,
+    fillColor: number,
+    accentColor: number,
+  ): void {
+    switch (archetype) {
+      case 'sprinter': {
+        // Lean angled cyan-streaked dart/chevron pointing along +X
+        g.poly(
+          [
+            r * 1.28,
+            0,
+            -r * 0.72,
+            -r * 0.86,
+            -r * 0.3,
+            0,
+            -r * 0.72,
+            r * 0.86,
+          ],
+          true,
+        )
+          .fill({ color: fillColor })
+          .stroke({ color: accentColor, width: 2, alpha: 0.95 });
+        g.poly([r * 0.78, 0, -r * 0.36, -r * 0.38, -r * 0.14, 0, -r * 0.36, r * 0.38], true).fill(
+          { color: accentColor, alpha: 0.85 },
+        );
+        break;
+      }
+      case 'brute': {
+        // Heavy armored octagon with bright orange core & shoulder plates
+        const pts: number[] = [];
+        for (let i = 0; i < 8; i++) {
+          const a = (Math.PI * 2 * i) / 8 + Math.PI / 8;
+          pts.push(Math.cos(a) * r, Math.sin(a) * r);
+        }
+        g.poly(pts, true)
+          .fill({ color: fillColor })
+          .stroke({ color: accentColor, width: 3, alpha: 0.95 });
+
+        // Shoulder armor plates
+        g.roundRect(-r * 0.45, -r * 0.92, r * 0.75, r * 0.36, 3)
+          .roundRect(-r * 0.45, r * 0.56, r * 0.75, r * 0.36, 3)
+          .fill({ color: 0x431407 })
+          .stroke({ color: accentColor, width: 1.5, alpha: 0.9 });
+
+        // Bright orange reactor core & forward visor
+        g.circle(0, 0, r * 0.34).fill({ color: accentColor, alpha: 0.95 });
+        g.circle(r * 0.08, 0, r * 0.16).fill({ color: 0xfef08a, alpha: 0.95 });
+        break;
+      }
+      case 'spitter': {
+        // Hunched lime-green body with glowing acid-green sac
+        g.ellipse(r * 0.12, 0, r * 0.88, r * 0.78)
+          .fill({ color: fillColor })
+          .stroke({ color: accentColor, width: 2, alpha: 0.92 });
+        g.circle(-r * 0.35, 0, r * 0.54)
+          .fill({ color: accentColor, alpha: 0.9 })
+          .stroke({ color: 0x1a2e05, width: 1.5 });
+        g.circle(-r * 0.35, 0, r * 0.25).fill({ color: 0xd9f99d, alpha: 0.95 });
+        g.circle(r * 0.72, -r * 0.2, 2.5)
+          .circle(r * 0.72, r * 0.2, 2.5)
+          .fill({ color: 0xfef08a });
+        break;
+      }
+      case 'bloater': {
+        // Swollen yellow-green orb (pulses in syncZombies)
+        g.circle(0, 0, r)
+          .fill({ color: fillColor })
+          .stroke({ color: accentColor, width: 2.3, alpha: 0.95 });
+        g.circle(-r * 0.28, -r * 0.32, r * 0.34)
+          .circle(r * 0.25, r * 0.28, r * 0.3)
+          .circle(-r * 0.18, r * 0.36, r * 0.22)
+          .fill({ color: 0xa3e635, alpha: 0.85 });
+        g.circle(0, 0, r * 0.32).fill({ color: accentColor, alpha: 0.9 });
+        break;
+      }
+      case 'mortar_husk': {
+        // Bulky dark-purple shell with glowing violet mortar barrel/back
+        const pts: number[] = [];
+        for (let i = 0; i < 6; i++) {
+          const a = (Math.PI * 2 * i) / 6;
+          pts.push(Math.cos(a) * r, Math.sin(a) * r);
+        }
+        g.poly(pts, true)
+          .fill({ color: fillColor })
+          .stroke({ color: accentColor, width: 2.5, alpha: 0.95 });
+        g.circle(-r * 0.12, 0, r * 0.56)
+          .fill({ color: 0x2e1065 })
+          .stroke({ color: accentColor, width: 2 });
+        g.circle(-r * 0.12, 0, r * 0.28).fill({ color: 0xe9d5ff, alpha: 0.95 });
+        break;
+      }
+      case 'necro_lich': {
+        // Floating violet diamond (rhombus) with bright magenta inner rune
+        g.poly([r * 1.2, 0, 0, r * 0.92, -r * 1.2, 0, 0, -r * 0.92], true)
+          .fill({ color: fillColor })
+          .stroke({ color: accentColor, width: 2.2, alpha: 0.96 });
+        g.poly([r * 0.56, 0, 0, r * 0.42, -r * 0.56, 0, 0, -r * 0.42], true).fill({
+          color: 0xf0abfc,
+          alpha: 0.92,
+        });
+        g.circle(r * 0.32, 0, 2.5).fill({ color: 0xffffff });
+        break;
+      }
+      case 'shambler':
+      default: {
+        // Jagged dark-green circle with bright lime bio-nodes
+        const pts: number[] = [];
+        const spikes = 12;
+        for (let i = 0; i < spikes; i++) {
+          const a = (Math.PI * 2 * i) / spikes;
+          const rad = r * (i % 2 === 0 ? 1.04 : 0.82);
+          pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
+        }
+        g.poly(pts, true)
+          .fill({ color: fillColor })
+          .stroke({ color: accentColor, width: 2, alpha: 0.92 });
+        g.circle(-r * 0.25, -r * 0.28, Math.max(2.5, r * 0.2))
+          .circle(-r * 0.22, r * 0.3, Math.max(2.2, r * 0.17))
+          .circle(r * 0.12, -r * 0.06, Math.max(2.2, r * 0.16))
+          .fill({ color: accentColor, alpha: 0.92 });
+        g.circle(r * 0.55, -r * 0.22, 2.2)
+          .circle(r * 0.55, r * 0.22, 2.2)
+          .fill({ color: 0xfef08a });
+        break;
+      }
+    }
+  }
+
+  private drawBossSilhouette(
+    g: Graphics,
+    archetype: BossArchetype,
+    r: number,
+    fillColor: number,
+    accentColor: number,
+  ): void {
+    if (archetype === 'siege_behemoth') {
+      const pts: number[] = [];
+      for (let i = 0; i < 8; i++) {
+        const a = (Math.PI * 2 * i) / 8 + Math.PI / 8;
+        pts.push(Math.cos(a) * r, Math.sin(a) * r);
+      }
+      g.poly(pts, true)
+        .fill({ color: fillColor })
+        .stroke({ color: accentColor, width: 4, alpha: 0.98 });
+      g.roundRect(-r * 0.52, -r * 0.95, r * 0.92, r * 0.34, 4)
+        .roundRect(-r * 0.52, r * 0.61, r * 0.92, r * 0.34, 4)
+        .fill({ color: 0x431407 })
+        .stroke({ color: accentColor, width: 2 });
+      g.circle(0, 0, r * 0.36).fill({ color: accentColor, alpha: 0.95 });
+      g.circle(0, 0, r * 0.16).fill({ color: 0xffffff, alpha: 0.95 });
+      return;
+    }
+
+    if (archetype === 'plague_archon') {
+      const pts: number[] = [];
+      for (let i = 0; i < 8; i++) {
+        const a = (Math.PI * 2 * i) / 8;
+        const rad = i % 2 === 0 ? r * 1.15 : r * 0.64;
+        pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
+      }
+      g.poly(pts, true)
+        .fill({ color: fillColor })
+        .stroke({ color: accentColor, width: 3.4, alpha: 0.98 });
+      g.poly([r * 0.55, 0, 0, r * 0.45, -r * 0.55, 0, 0, -r * 0.45], true).fill({
+        color: 0xf0abfc,
+        alpha: 0.95,
+      });
+      return;
+    }
+
+    // broodmother
+    const pts: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      const a = (Math.PI * 2 * i) / 12;
+      const rad = i % 2 === 0 ? r * 1.06 : r * 0.84;
+      pts.push(Math.cos(a) * rad, Math.sin(a) * rad);
+    }
+    g.poly(pts, true)
+      .fill({ color: fillColor })
+      .stroke({ color: accentColor, width: 3.4, alpha: 0.98 });
+    g.circle(-r * 0.3, -r * 0.25, r * 0.24)
+      .circle(-r * 0.3, r * 0.25, r * 0.24)
+      .circle(r * 0.2, 0, r * 0.26)
+      .fill({ color: accentColor, alpha: 0.9 });
+  }
+
   private acquirePlayerRig(): PooledPlayerRig {
     const reused = this.freePlayerRigs.pop();
     if (reused) {
@@ -820,6 +1720,19 @@ export class ArenaRenderer {
     }
 
     const container = new Container();
+
+    const reviveZoneRing = new Graphics();
+    reviveZoneRing
+      .circle(0, 0, COOP_REVIVE_RADIUS)
+      .fill({ color: COLORS.enemyPvpCrimson, alpha: 0.08 })
+      .stroke({ color: COLORS.telegraphRed, width: 2.2, alpha: 0.88 })
+      .circle(0, 0, PLAYER_VISUAL_RADIUS + 6)
+      .stroke({ color: COLORS.enemyPvpCrimson, width: 1.8, alpha: 0.75 });
+    reviveZoneRing.visible = false;
+
+    const reviveProgressArc = new Graphics();
+    reviveProgressArc.visible = false;
+
     const hullGroup = new Container();
     const dashAura = new Graphics();
     dashAura
@@ -867,11 +1780,13 @@ export class ArenaRenderer {
     shieldBarFill.visible = false;
 
     hudGroup.addChild(nameText, hpBarBg, hpBarFill, shieldBarFill);
-    container.addChild(hullGroup, hitboxDot, hudGroup);
+    container.addChild(reviveZoneRing, reviveProgressArc, hullGroup, hitboxDot, hudGroup);
     this.entityLayer.addChild(container);
 
     return {
       container,
+      reviveZoneRing,
+      reviveProgressArc,
       hullGroup,
       dashAura,
       bodyGraphic,
@@ -886,6 +1801,7 @@ export class ArenaRenderer {
       lastBodyColor: -1,
       lastIsLocal: false,
       lastNickname: '',
+      lastReviveProgress: -1,
     };
   }
 
@@ -895,6 +1811,7 @@ export class ArenaRenderer {
     bodyColor: number,
     isLocal: boolean,
   ): void {
+    const visorR = PLAYER_VISUAL_RADIUS - 5;
     rig.bodyGraphic.clear();
     rig.bodyGraphic
       .circle(2, 3, PLAYER_VISUAL_RADIUS)
@@ -902,7 +1819,8 @@ export class ArenaRenderer {
       .circle(0, 0, PLAYER_VISUAL_RADIUS)
       .fill({ color: 0x162032 })
       .stroke({ color: bodyColor, width: isLocal ? 2.8 : 2.2, alpha: 0.95 })
-      .arc(0, 0, PLAYER_VISUAL_RADIUS - 5, -0.65, 0.65)
+      .moveTo(Math.cos(-0.65) * visorR, Math.sin(-0.65) * visorR)
+      .arc(0, 0, visorR, -0.65, 0.65)
       .stroke({ color: 0xe2e8f0, width: 3, alpha: 0.9 });
 
     rig.dashAura.tint = bodyColor;
@@ -960,6 +1878,15 @@ export class ArenaRenderer {
 
   private acquireSpark(): PooledSpark | null {
     for (const item of this.sparkPool) {
+      if (!item.active) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  private acquireShockwave(): PooledShockwave | null {
+    for (const item of this.shockwavePool) {
       if (!item.active) {
         return item;
       }

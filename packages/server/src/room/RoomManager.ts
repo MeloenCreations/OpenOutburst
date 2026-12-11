@@ -250,14 +250,19 @@ export class RoomManager {
       return;
     }
 
-    if (room.phase !== 'lobby') {
-      this.sendError(conn, 'MATCH_IN_PROGRESS', 'Match is already in progress.');
+    const existingCode = this.playerToRoom.get(conn.id);
+    if (existingCode === code) {
+      if (room.phase === 'lobby') {
+        this.broadcastRoomState(room);
+      }
       return;
     }
 
-    const existingCode = this.playerToRoom.get(conn.id);
-    if (existingCode === code) {
-      this.broadcastRoomState(room);
+    if (
+      room.phase === 'ended' ||
+      (room.phase === 'playing' && room.settings.mode !== 'coop')
+    ) {
+      this.sendError(conn, 'MATCH_IN_PROGRESS', 'Match is already in progress.');
       return;
     }
 
@@ -286,7 +291,26 @@ export class RoomManager {
       ready: false,
     });
     this.playerToRoom.set(conn.id, code);
-    this.broadcastRoomState(room);
+
+    if (room.phase === 'lobby') {
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    if (room.phase === 'playing' && room.settings.mode === 'coop' && room.sim) {
+      room.sim.addLateJoinPlayer(conn.id, nickname, weaponId);
+      const map = room.sim.getMap();
+      conn.send({
+        type: 'match_start',
+        seed: map.seed,
+        mode: room.settings.mode,
+        difficulty: room.settings.difficulty,
+        worldSize: map.worldSize,
+        obstacles: [...map.obstacles],
+        hazards: [...map.hazards],
+        localPlayerId: conn.id,
+      });
+    }
   }
 
   private handleLobbyUpdate(conn: RoomConnection, msg: LobbyUpdateMessage): void {
@@ -443,6 +467,17 @@ export class RoomManager {
     const now = Date.now();
     for (const p of room.players) {
       p.conn.send(room.sim.buildSnapshot(p.id, now));
+    }
+
+    if (room.sim.isMatchOver()) {
+      const matchOver = room.sim.getMatchOverMessage();
+      room.phase = 'ended';
+      this.stopRoomTimer(room);
+      if (matchOver) {
+        for (const p of room.players) {
+          p.conn.send(matchOver);
+        }
+      }
     }
   }
 

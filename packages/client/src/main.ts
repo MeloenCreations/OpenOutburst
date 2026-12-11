@@ -119,6 +119,7 @@ async function bootstrap(): Promise<void> {
     },
     onMatchStart: (msg: MatchStartMessage) => {
       lobbyUI.hideAll();
+      hudUI.hideMatchOver();
       gameClient.startMatch(msg, {
         roomCode: currentRoomCode,
         isHost,
@@ -126,6 +127,10 @@ async function bootstrap(): Promise<void> {
     },
     onSnapshot: (msg) => {
       gameClient.onSnapshot(msg);
+    },
+    onMatchOver: (msg) => {
+      gameClient.freezeForMatchOver();
+      hudUI.showMatchOver(msg, isHost);
     },
     onLatency: (ms) => {
       gameClient.setLatency(ms);

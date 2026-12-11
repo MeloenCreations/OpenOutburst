@@ -1,6 +1,7 @@
 import type {
   ClientMessage,
   ErrorMessage,
+  MatchOverMessage,
   MatchStartMessage,
   RoomStateMessage,
   ServerMessage,
@@ -13,6 +14,7 @@ export interface NetworkEvents {
   onRoomState?: (msg: RoomStateMessage) => void;
   onMatchStart?: (msg: MatchStartMessage) => void;
   onSnapshot?: (msg: SnapshotMessage) => void;
+  onMatchOver?: (msg: MatchOverMessage) => void;
   onError?: (msg: ErrorMessage) => void;
   onLatency?: (ms: number) => void;
 }
@@ -136,6 +138,9 @@ export class NetworkClient {
         break;
       case 'snapshot':
         this.events.onSnapshot?.(msg);
+        break;
+      case 'match_over':
+        this.events.onMatchOver?.(msg);
         break;
       case 'error':
         this.events.onError?.(msg);

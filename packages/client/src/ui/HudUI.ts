@@ -3,11 +3,26 @@ import {
   MAX_PLAYERS_PER_ROOM,
   STARTER_WEAPONS,
 } from '@openoutburst/shared';
-import type { Difficulty, GameMode, SnapshotPlayer } from '@openoutburst/shared';
+import type {
+  Difficulty,
+  GameMode,
+  MatchOverMessage,
+  ScoreState,
+  SnapshotPlayer,
+  WaveState,
+} from '@openoutburst/shared';
 
 export interface HudCallbacks {
   onRematch?: () => void;
   onLeaveMatch?: () => void;
+}
+
+export interface HudUpdateMeta {
+  playerCount: number;
+  pingMs: number;
+  graceRemainingSec?: number;
+  wave?: WaveState;
+  score?: ScoreState;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -29,12 +44,21 @@ function toHexColor(color: number): string {
   return `#${color.toString(16).padStart(6, '0')}`;
 }
 
+function formatDuration(totalSec: number): string {
+  const clamped = Math.max(0, Math.floor(totalSec));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export class HudUI {
   private readonly callbacks: HudCallbacks;
   private readonly hudEl: HTMLElement;
+  private readonly matchOverEl: HTMLElement;
 
   private roomCode = '';
   private copyTimer: number | null = null;
+  private isHost = false;
 
   // Top-left refs
   private roomBtn!: HTMLButtonElement;
@@ -45,6 +69,14 @@ export class HudUI {
 
   // Top-center refs
   private graceBanner!: HTMLElement;
+  private coopPill!: HTMLElement;
+  private wavePrimaryEl!: HTMLElement;
+  private waveStatusEl!: HTMLElement;
+  private scoreValEl!: HTMLElement;
+  private comboBadgeEl!: HTMLElement;
+
+  // Center-bottom status alert banner
+  private statusBannerEl!: HTMLElement;
 
   // Bottom-left refs
   private weaponSwatch!: HTMLElement;
@@ -56,9 +88,14 @@ export class HudUI {
   private dashTextEl!: HTMLElement;
   private dashFillEl!: HTMLElement;
 
+  // Match-over modal refs
+  private matchOverRematchBtn: HTMLButtonElement | null = null;
+  private matchOverWaitNote: HTMLElement | null = null;
+
   constructor(callbacks?: HudCallbacks) {
     this.callbacks = callbacks ?? {};
     this.hudEl = this.resolveContainer('hud-overlay', 'hud-overlay is-hidden');
+    this.matchOverEl = this.resolveContainer('match-over-overlay', 'screen-overlay is-hidden');
     this.buildDom();
   }
 
@@ -72,22 +109,32 @@ export class HudUI {
 
     this.setHost(meta.isHost);
     this.graceBanner.classList.add('is-hidden');
+    this.coopPill.classList.add('is-hidden');
+    this.statusBannerEl.classList.add('is-hidden');
+    this.hideMatchOver();
     this.hudEl.classList.remove('is-hidden');
   }
 
   hide(): void {
     this.hudEl.classList.add('is-hidden');
     this.graceBanner.classList.add('is-hidden');
+    this.coopPill.classList.add('is-hidden');
+    this.statusBannerEl.classList.add('is-hidden');
+    this.hideMatchOver();
   }
 
   setHost(isHost: boolean): void {
+    this.isHost = isHost;
     this.rematchBtn.classList.toggle('is-hidden', !isHost);
+    if (this.matchOverRematchBtn) {
+      this.matchOverRematchBtn.classList.toggle('is-hidden', !isHost);
+    }
+    if (this.matchOverWaitNote) {
+      this.matchOverWaitNote.classList.toggle('is-hidden', isHost);
+    }
   }
 
-  update(
-    player: SnapshotPlayer,
-    meta: { playerCount: number; pingMs: number; graceRemainingSec?: number },
-  ): void {
+  update(player: SnapshotPlayer, meta: HudUpdateMeta): void {
     const clampedPing = Math.max(0, Math.round(meta.pingMs));
     this.pingValEl.textContent = `${clampedPing} ms`;
     this.playersValEl.textContent = `${meta.playerCount}/${MAX_PLAYERS_PER_ROOM}`;
@@ -97,6 +144,47 @@ export class HudUI {
       this.graceBanner.classList.remove('is-hidden');
     } else {
       this.graceBanner.classList.add('is-hidden');
+    }
+
+    // Co-op Wave & Score HUD pill
+    if (meta.wave) {
+      this.coopPill.classList.remove('is-hidden');
+      this.wavePrimaryEl.textContent = `WAVE ${meta.wave.wave}`;
+
+      if (meta.wave.inBreather) {
+        const sec = Math.max(0, Math.ceil(meta.wave.breatherRemainingSec));
+        this.waveStatusEl.textContent = `WAVE CLEAR — NEXT WAVE IN ${sec}s`;
+        this.waveStatusEl.classList.add('is-breather');
+      } else {
+        const remaining = Math.max(0, meta.wave.zombiesRemaining);
+        this.waveStatusEl.textContent = `ZOMBIES: ${remaining}`;
+        this.waveStatusEl.classList.remove('is-breather');
+      }
+
+      const teamScore = Math.max(0, Math.round(meta.score?.teamScore ?? 0));
+      this.scoreValEl.textContent = `SCORE ${teamScore.toLocaleString('en-US')}`;
+
+      const combo = meta.score?.comboMultiplier ?? 1;
+      if (combo > 1) {
+        this.comboBadgeEl.textContent = `x${combo.toFixed(2)} COMBO`;
+        this.comboBadgeEl.classList.remove('is-hidden');
+      } else {
+        this.comboBadgeEl.classList.add('is-hidden');
+      }
+    } else {
+      this.coopPill.classList.add('is-hidden');
+    }
+
+    // Center-bottom downed / spectating alert banner
+    if (player.lifeState === 'downed') {
+      const bleedSec = Math.max(0, player.bleedoutRemainingSec ?? 0).toFixed(1);
+      this.statusBannerEl.textContent = `DOWNED — CRAWL TO TEAMMATE · BLEEDOUT ${bleedSec}s`;
+      this.statusBannerEl.className = 'hud-status-banner is-downed';
+    } else if (player.lifeState === 'spectating') {
+      this.statusBannerEl.textContent = 'SPECTATING — RESPAWNS ON WAVE CLEAR';
+      this.statusBannerEl.className = 'hud-status-banner is-spectating';
+    } else {
+      this.statusBannerEl.className = 'hud-status-banner is-hidden';
     }
 
     // Active weapon pill
@@ -155,6 +243,195 @@ export class HudUI {
     }
   }
 
+  showMatchOver(msg: MatchOverMessage, isHost: boolean): void {
+    this.isHost = isHost;
+    this.statusBannerEl.classList.add('is-hidden');
+    this.matchOverEl.replaceChildren();
+
+    const shell = el('section', 'tactical-shell match-over-shell');
+
+    // Header
+    const header = el('header', 'shell-header match-over-header');
+    const titleStack = el('div', 'brand-stack');
+    const modeTag = msg.mode === 'coop' ? 'CO-OP EXTRACTION REPORT' : 'BATTLE ROYALE REPORT';
+    titleStack.appendChild(el('span', 'brand-eyebrow', modeTag));
+
+    const titleLabel = msg.victory ? 'VICTORY' : 'FULL TEAM WIPE';
+    const titleEl = el(
+      'h2',
+      `match-over-title ${msg.victory ? 'is-victory' : 'is-wipe'}`,
+      titleLabel,
+    );
+    titleStack.appendChild(titleEl);
+
+    const diffLabel = DIFFICULTY_PRESETS[msg.summary.difficulty].label.toUpperCase();
+    const badgeEl = el(
+      'div',
+      `match-over-badge ${msg.victory ? 'is-victory' : 'is-wipe'}`,
+      msg.victory ? 'SQUAD SURVIVED' : 'SQUAD ELIMINATED',
+    );
+    header.appendChild(titleStack);
+    header.appendChild(badgeEl);
+    shell.appendChild(header);
+
+    // Summary metrics grid
+    const metricsGrid = el('div', 'match-over-metrics');
+    const metrics: Array<{ label: string; value: string; accent?: string }> = [
+      {
+        label: 'WAVE REACHED',
+        value:
+          msg.summary.waveReached !== undefined ? `WAVE ${msg.summary.waveReached}` : 'BR',
+      },
+      {
+        label: 'FINAL TEAM SCORE',
+        value: Math.max(0, Math.round(msg.summary.teamScore ?? 0)).toLocaleString('en-US'),
+        accent: 'is-cyan',
+      },
+      {
+        label: 'DURATION',
+        value: formatDuration(msg.summary.durationSec),
+      },
+      {
+        label: 'DIFFICULTY',
+        value: diffLabel,
+      },
+    ];
+
+    for (const metric of metrics) {
+      const card = el('div', 'match-metric-card');
+      card.appendChild(el('span', 'match-metric-label', metric.label));
+      card.appendChild(
+        el(
+          'span',
+          `match-metric-value${metric.accent ? ` ${metric.accent}` : ''}`,
+          metric.value,
+        ),
+      );
+      metricsGrid.appendChild(card);
+    }
+    shell.appendChild(metricsGrid);
+
+    // Per-player breakdown table
+    const tablePanel = el('div', 'tactical-panel');
+    const tableHeader = el('div', 'panel-header-row');
+    tableHeader.appendChild(el('span', 'panel-label', 'SQUAD PERFORMANCE BREAKDOWN'));
+    if (msg.leaderboardUpdated) {
+      tableHeader.appendChild(
+        el('span', 'host-controls-tag is-host', 'LEADERBOARD UPDATED'),
+      );
+    }
+    tablePanel.appendChild(tableHeader);
+
+    const tableWrap = el('div', 'match-table-wrap');
+    const table = el('table', 'match-summary-table');
+
+    const thead = el('thead');
+    const headRow = el('tr');
+    for (const col of ['Survivor', 'Weapon', 'Kills', 'Damage', 'Revives']) {
+      headRow.appendChild(el('th', undefined, col));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el('tbody');
+    const sortedPlayers = [...msg.summary.players].sort((a, b) => {
+      if (a.placement !== b.placement) {
+        return a.placement - b.placement;
+      }
+      return b.zombieKills + b.playerKills - (a.zombieKills + a.playerKills);
+    });
+
+    for (const p of sortedPlayers) {
+      const row = el('tr');
+      if (msg.winnerId && p.id === msg.winnerId) {
+        row.classList.add('is-winner');
+      }
+
+      const survivorTd = el('td', 'match-cell-survivor');
+      const nameWrap = el('div', 'match-survivor-wrap');
+      nameWrap.appendChild(el('span', 'match-survivor-name', p.nickname));
+      if (p.isBot) {
+        nameWrap.appendChild(el('span', 'mini-badge badge-bot', 'BOT'));
+      }
+      survivorTd.appendChild(nameWrap);
+
+      const weaponDef = STARTER_WEAPONS[p.weaponId];
+      const weaponName = p.evolvedWeaponId ? weaponDef.evolution.name : weaponDef.name;
+      const weaponTd = el('td', 'match-cell-weapon');
+      const weaponWrap = el('div', 'match-weapon-wrap');
+      const dot = el('span', 'weapon-swatch');
+      const hex = toHexColor(weaponDef.base.color);
+      dot.style.color = hex;
+      dot.style.backgroundColor = hex;
+      weaponWrap.appendChild(dot);
+      weaponWrap.appendChild(el('span', undefined, `${weaponName} · LV ${p.level}`));
+      weaponTd.appendChild(weaponWrap);
+
+      const killsTotal = p.zombieKills + p.playerKills;
+      const killsTd = el('td', 'match-cell-num', killsTotal.toLocaleString('en-US'));
+      const dmgTd = el(
+        'td',
+        'match-cell-num',
+        Math.round(p.damageDealt).toLocaleString('en-US'),
+      );
+      const revivesTd = el('td', 'match-cell-num', String(p.revives));
+
+      row.appendChild(survivorTd);
+      row.appendChild(weaponTd);
+      row.appendChild(killsTd);
+      row.appendChild(dmgTd);
+      row.appendChild(revivesTd);
+      tbody.appendChild(row);
+    }
+
+    table.appendChild(tbody);
+    tableWrap.appendChild(table);
+    tablePanel.appendChild(tableWrap);
+    shell.appendChild(tablePanel);
+
+    // Footer actions
+    const footer = el('footer', 'lobby-footer match-over-footer');
+    const leaveBtn = el('button', 'ui-btn ui-btn-leave', 'Leave to Menu');
+    leaveBtn.type = 'button';
+    leaveBtn.addEventListener('click', () => {
+      this.callbacks.onLeaveMatch?.();
+    });
+
+    const rightActions = el('div', 'lobby-footer-right');
+    const waitNote = el(
+      'span',
+      `waiting-host-note${this.isHost ? ' is-hidden' : ''}`,
+      'Waiting for host to start rematch...',
+    );
+    const rematchBtn = el(
+      'button',
+      `ui-btn ui-btn-cyan${this.isHost ? '' : ' is-hidden'}`,
+      'Return to Lobby / Rematch',
+    );
+    rematchBtn.type = 'button';
+    rematchBtn.addEventListener('click', () => {
+      this.callbacks.onRematch?.();
+    });
+
+    this.matchOverWaitNote = waitNote;
+    this.matchOverRematchBtn = rematchBtn;
+
+    rightActions.appendChild(waitNote);
+    rightActions.appendChild(rematchBtn);
+    footer.appendChild(leaveBtn);
+    footer.appendChild(rightActions);
+    shell.appendChild(footer);
+
+    this.matchOverEl.appendChild(shell);
+    this.matchOverEl.classList.remove('is-hidden');
+  }
+
+  hideMatchOver(): void {
+    this.matchOverEl.classList.add('is-hidden');
+    this.matchOverRematchBtn = null;
+    this.matchOverWaitNote = null;
+  }
+
   private resolveContainer(id: string, defaultClass: string): HTMLElement {
     const existing = document.getElementById(id);
     if (existing) {
@@ -211,10 +488,28 @@ export class HudUI {
     topLeft.appendChild(this.rematchBtn);
     topLeft.appendChild(leaveBtn);
 
-    // Top-center grace period banner
+    // Top-center container (Co-op Wave/Score pill + BR Grace banner)
     const topCenter = el('div', 'hud-top-center');
+
+    this.coopPill = el('div', 'hud-coop-pill is-hidden');
+    this.wavePrimaryEl = el('span', 'hud-coop-wave', 'WAVE 1');
+    this.waveStatusEl = el('span', 'hud-coop-status', 'ZOMBIES: 0');
+    const sep1 = el('span', 'hud-net-divider', '|');
+    this.scoreValEl = el('span', 'hud-coop-score', 'SCORE 0');
+    this.comboBadgeEl = el('span', 'hud-combo-badge is-hidden', 'x1.00 COMBO');
+
+    this.coopPill.appendChild(this.wavePrimaryEl);
+    this.coopPill.appendChild(this.waveStatusEl);
+    this.coopPill.appendChild(sep1);
+    this.coopPill.appendChild(this.scoreValEl);
+    this.coopPill.appendChild(this.comboBadgeEl);
+
     this.graceBanner = el('div', 'hud-grace-banner is-hidden', 'PVP GRACE PERIOD: 20s');
+    topCenter.appendChild(this.coopPill);
     topCenter.appendChild(this.graceBanner);
+
+    // Center-bottom status alert banner (Downed / Spectating)
+    this.statusBannerEl = el('div', 'hud-status-banner is-hidden');
 
     // Bottom-left vitals card
     const bottomLeft = el('div', 'hud-bottom-left');
@@ -275,6 +570,7 @@ export class HudUI {
 
     this.hudEl.appendChild(topLeft);
     this.hudEl.appendChild(topCenter);
+    this.hudEl.appendChild(this.statusBannerEl);
     this.hudEl.appendChild(bottomLeft);
     this.hudEl.appendChild(bottomRight);
   }
